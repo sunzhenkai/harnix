@@ -1,0 +1,21 @@
+{
+  "name": "@harnix/tools-web",
+  "version": "0.1.0",
+  "type": "module",
+  "files": ["dist"],
+  "description": "DeepSeek standalone Tools API (web_search and web_fetch) HarnessTool adapters.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@harnix/core": "workspace:*"
+  },
+  "scripts": {
+    "clean": "rm -rf dist *.tsbuildinfo",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json"
+  }
+}

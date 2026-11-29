@@ -55,6 +55,9 @@ importers:
       '@harnix/pi':
         specifier: workspace:*
         version: link:../pi
+      '@harnix/tools-web':
+        specifier: workspace:*
+        version: link:../tools-web
 
   packages/native:
     dependencies:
@@ -70,6 +73,12 @@ importers:
       '@mariozechner/pi-ai':
         specifier: ^0.73.1
         version: 0.73.1(ws@8.23.0)(zod@4.6.7)
+
+  packages/tools-web:
+    dependencies:
+      '@harnix/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 

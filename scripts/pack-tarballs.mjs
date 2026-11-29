@@ -20,6 +20,7 @@ const PACKAGES = [
   { dir: 'packages/native', pkgName: '@harnix/native', tgzName: 'harnix-native.tgz' },
   { dir: 'packages/pi', pkgName: '@harnix/pi', tgzName: 'harnix-pi.tgz' },
   { dir: 'packages/acp', pkgName: '@harnix/acp', tgzName: 'harnix-acp.tgz' },
+  { dir: 'packages/tools-web', pkgName: '@harnix/tools-web', tgzName: 'harnix-tools-web.tgz' },
   { dir: 'packages/harnix', pkgName: 'harnix', tgzName: 'harnix.tgz' },
 ];
 
@@ -76,6 +77,7 @@ async function main() {
       '@harnix/native': 'file:./vendor/harnix/harnix-native.tgz',
       '@harnix/pi': 'file:./vendor/harnix/harnix-pi.tgz',
       '@harnix/acp': 'file:./vendor/harnix/harnix-acp.tgz',
+      '@harnix/tools-web': 'file:./vendor/harnix/harnix-tools-web.tgz',
     },
   };
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

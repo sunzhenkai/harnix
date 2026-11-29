@@ -19,6 +19,7 @@ export * from '@harnix/core';
 export * from '@harnix/native';
 export * from '@harnix/pi';
 export * from '@harnix/acp';
+export * from '@harnix/tools-web';
 
 export interface HarnessProviderCredentials {
   readonly kind: NativeProviderKind;
@@ -91,6 +92,8 @@ export function createHarness(options: CreateHarnessOptions): Harness {
         model: options.provider.model,
         temperature: cfg.temperature,
         maxTokens: cfg.maxTokens,
+        reasoningEffort: cfg.reasoningEffort,
+        thinkingBudgetTokens: cfg.thinkingBudgetTokens,
         includeUsage: cfg.includeUsage,
         headers: options.provider.headers,
       },
@@ -112,6 +115,7 @@ export function createHarness(options: CreateHarnessOptions): Harness {
         baseUrl: options.provider.baseUrl,
         apiKey: options.provider.apiKey,
         modelId: options.provider.model,
+        headers: options.provider.headers,
         reasoning: cfg.reasoning,
         contextWindow: cfg.contextWindow,
         maxTokens: cfg.maxTokens,

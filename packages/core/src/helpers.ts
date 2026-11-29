@@ -3,6 +3,7 @@ import { HarnixError, toHarnixError } from './errors.js';
 import type { HarnessEvent, HarnessEventPayload } from './events.js';
 import type {
   Harness,
+  HarnessAttachment,
   HarnessCapabilities,
   HarnessCapability,
   HarnessEventListener,
@@ -12,6 +13,7 @@ import type {
   HarnessRunResult,
   HarnessSession,
   HarnessSessionOptions,
+  HarnessSessionSendOptions,
   PermissionHandler,
 } from './types.js';
 
@@ -214,17 +216,17 @@ export class InMemoryHarnessSession implements HarnessSession {
     this.id = options.sessionId ?? createSessionId();
   }
 
-  async send(input: string, runOptions?: HarnessRunOptions): Promise<HarnessRunResult> {
+  async send(input: string, runOptions?: HarnessSessionSendOptions): Promise<HarnessRunResult> {
     this.ensureOpen();
-    const request = this.buildRequest(input);
+    const request = this.buildRequest(input, runOptions?.attachments);
     const result = await this.harness.run(request, runOptions);
-    this.appendTurn(input, result);
+    this.appendTurn(input, result, runOptions?.attachments);
     return result;
   }
 
-  async *stream(input: string, runOptions?: HarnessRunOptions): AsyncIterable<HarnessEvent> {
+  async *stream(input: string, runOptions?: HarnessSessionSendOptions): AsyncIterable<HarnessEvent> {
     this.ensureOpen();
-    const request = this.buildRequest(input);
+    const request = this.buildRequest(input, runOptions?.attachments);
     let finalResult: HarnessRunResult | undefined;
     for await (const event of this.harness.stream(request, runOptions)) {
       if (event.type === 'run.completed') {
@@ -233,7 +235,7 @@ export class InMemoryHarnessSession implements HarnessSession {
       yield event;
     }
     if (finalResult) {
-      this.appendTurn(input, finalResult);
+      this.appendTurn(input, finalResult, runOptions?.attachments);
     }
   }
 
@@ -251,11 +253,12 @@ export class InMemoryHarnessSession implements HarnessSession {
     }
   }
 
-  private buildRequest(input: string): HarnessRunRequest {
+  private buildRequest(input: string, attachments?: readonly HarnessAttachment[]): HarnessRunRequest {
     return {
       sessionId: this.id,
       ...(this.options.cwd !== undefined ? { cwd: this.options.cwd } : {}),
       input,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       systemPrompt: this.options.systemPrompt,
       history: this.messages,
       tools: this.options.tools,
@@ -263,13 +266,21 @@ export class InMemoryHarnessSession implements HarnessSession {
     };
   }
 
-  private appendTurn(input: string, result: HarnessRunResult): void {
+  private appendTurn(
+    input: string,
+    result: HarnessRunResult,
+    attachments?: readonly HarnessAttachment[],
+  ): void {
     if (result.messages.length > 0) {
       this.messages = [...this.messages, ...result.messages];
       return;
     }
     this.messages.push(
-      { role: 'user', content: input },
+      {
+        role: 'user',
+        content: input,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      },
       {
         role: 'assistant',
         content: result.text,

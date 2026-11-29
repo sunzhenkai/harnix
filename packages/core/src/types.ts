@@ -16,30 +16,53 @@ export interface HarnessCapabilities {
   readonly supported: readonly HarnessCapability[];
 }
 
+export type HarnessReasoningEffort = 'low' | 'medium' | 'high';
+
+export interface HarnessAttachment {
+  readonly kind: 'image';
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly name?: string;
+}
+
 export interface HarnessToolCall {
   readonly id: string;
   readonly name: string;
   readonly arguments: Record<string, unknown>;
 }
 
+export interface HarnessSystemMessage {
+  readonly role: 'system';
+  readonly content: string;
+}
+
+export interface HarnessUserMessage {
+  readonly role: 'user';
+  readonly content: string;
+  readonly attachments?: readonly HarnessAttachment[];
+}
+
+export interface HarnessAssistantMessage {
+  readonly role: 'assistant';
+  readonly content: string;
+  readonly thinking?: string;
+  readonly thinkingSignature?: string;
+  readonly toolCalls?: readonly HarnessToolCall[];
+}
+
+export interface HarnessToolMessage {
+  readonly role: 'tool';
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly content: string;
+  readonly isError?: boolean;
+}
+
 export type HarnessMessage =
-  | {
-      readonly role: 'system' | 'user';
-      readonly content: string;
-    }
-  | {
-      readonly role: 'assistant';
-      readonly content: string;
-      readonly thinking?: string;
-      readonly toolCalls?: readonly HarnessToolCall[];
-    }
-  | {
-      readonly role: 'tool';
-      readonly toolCallId: string;
-      readonly toolName: string;
-      readonly content: string;
-      readonly isError?: boolean;
-    };
+  | HarnessSystemMessage
+  | HarnessUserMessage
+  | HarnessAssistantMessage
+  | HarnessToolMessage;
 
 export interface HarnessToolResult {
   readonly content: string;
@@ -51,6 +74,7 @@ export interface HarnessToolContext {
   readonly runId: string;
   readonly sessionId?: string;
   readonly signal: AbortSignal;
+  readonly emitUpdate?: (message: string, data?: unknown) => Promise<void> | void;
 }
 
 export interface HarnessTool {
@@ -115,6 +139,7 @@ export interface HarnessRunRequest {
   readonly sessionId?: string;
   readonly cwd?: string;
   readonly input: string;
+  readonly attachments?: readonly HarnessAttachment[];
   readonly systemPrompt?: string;
   readonly history?: readonly HarnessMessage[];
   readonly tools?: readonly HarnessTool[];
@@ -122,6 +147,9 @@ export interface HarnessRunRequest {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly toolChoice?: HarnessToolChoice;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
+  readonly parallelToolCalls?: boolean;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -169,10 +197,14 @@ export interface HarnessSessionOptions {
   readonly metadata?: Record<string, unknown>;
 }
 
+export interface HarnessSessionSendOptions extends HarnessRunOptions {
+  readonly attachments?: readonly HarnessAttachment[];
+}
+
 export interface HarnessSession {
   readonly id: string;
-  send(input: string, options?: HarnessRunOptions): Promise<HarnessRunResult>;
-  stream(input: string, options?: HarnessRunOptions): AsyncIterable<HarnessEvent>;
+  send(input: string, options?: HarnessSessionSendOptions): Promise<HarnessRunResult>;
+  stream(input: string, options?: HarnessSessionSendOptions): AsyncIterable<HarnessEvent>;
   history(): readonly HarnessMessage[];
   close(): Promise<void>;
 }

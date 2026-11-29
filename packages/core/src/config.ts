@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { HarnixError } from './errors.js';
 import type { HarnessPermissionMode } from './permissions.js';
-import type { HarnessCapability } from './types.js';
+import type { HarnessCapability, HarnessReasoningEffort } from './types.js';
 
 export const HARNESS_KINDS = ['native', 'pi', 'acp'] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
@@ -37,6 +37,8 @@ export interface NativeHarnessSettings {
   readonly model?: string;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly maxTurns: number;
   readonly maxToolCalls: number;
   readonly maxToolCallsPerTurn: number;
@@ -219,6 +221,15 @@ function normalizePermissionMode(value: unknown, fallback: HarnessPermissionMode
   return fallback;
 }
 
+function normalizeReasoningEffort(value: unknown): HarnessReasoningEffort | undefined {
+  const raw = asOptionalNonEmptyString(value);
+  if (raw === undefined) return undefined;
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  throw invalidConfig('native.reasoningEffort', 'must be low, medium, or high');
+}
+
 function normalizeHarnessKind(value: unknown, fallback: HarnessKind): HarnessKind {
   if (typeof value === 'string' && (HARNESS_KINDS as readonly string[]).includes(value)) {
     return value as HarnessKind;
@@ -332,6 +343,12 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
         : {}),
       ...(asOptionalNumber(rawNative['maxTokens']) !== undefined
         ? { maxTokens: asOptionalNumber(rawNative['maxTokens']) }
+        : {}),
+      ...(normalizeReasoningEffort(rawNative['reasoningEffort']) !== undefined
+        ? { reasoningEffort: normalizeReasoningEffort(rawNative['reasoningEffort']) }
+        : {}),
+      ...(asOptionalNumber(rawNative['thinkingBudgetTokens']) !== undefined
+        ? { thinkingBudgetTokens: asOptionalNumber(rawNative['thinkingBudgetTokens']) }
         : {}),
       maxTurns: asNumber(rawNative['maxTurns'], defaults.native.maxTurns),
       maxToolCalls: asNumber(rawNative['maxToolCalls'], defaults.native.maxToolCalls),
@@ -450,6 +467,17 @@ export function validateHarnixSettings(settings: HarnixSettings): void {
   }
   if (settings.native.maxTokens !== undefined) {
     checkRange(settings.native.maxTokens, 1, 200_000, 'native.maxTokens');
+  }
+  if (
+    settings.native.reasoningEffort !== undefined &&
+    settings.native.reasoningEffort !== 'low' &&
+    settings.native.reasoningEffort !== 'medium' &&
+    settings.native.reasoningEffort !== 'high'
+  ) {
+    throw invalidConfig('native.reasoningEffort', 'must be low, medium, or high');
+  }
+  if (settings.native.thinkingBudgetTokens !== undefined) {
+    checkRange(settings.native.thinkingBudgetTokens, 0, 200_000, 'native.thinkingBudgetTokens');
   }
   checkRange(settings.native.maxTurns, 1, 64, 'native.maxTurns');
   checkRange(settings.native.maxToolCalls, 1, 256, 'native.maxToolCalls');

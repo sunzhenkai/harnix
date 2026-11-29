@@ -6,6 +6,7 @@ import {
   allowAllPermissions,
   combineSignals,
   HarnixError,
+  type HarnessAttachment,
   type PermissionDecision,
   type PermissionHandler,
   type PermissionRequest,
@@ -17,12 +18,14 @@ export interface AcpAgentSpawnConfig {
   readonly command: string;
   readonly args?: readonly string[];
   readonly env?: Record<string, string>;
+  readonly envOverrides?: Readonly<Record<string, string>>;
   readonly envPassthrough?: readonly string[];
   readonly cwd?: string;
   readonly mcpServers?: readonly unknown[];
   readonly initTimeoutMs?: number;
   readonly promptTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
+  readonly maxLineBytes?: number;
   readonly clientInfo?: {
     readonly name: string;
     readonly title?: string;
@@ -61,15 +64,16 @@ function waitWithCancel(ms: number): { promise: Promise<'timeout'>; cancel: () =
 }
 
 function buildSpawnEnv(config: AcpAgentSpawnConfig): NodeJS.ProcessEnv {
+  const base: NodeJS.ProcessEnv = {};
   if (!config.envPassthrough) {
-    return { ...process.env, ...config.env };
+    Object.assign(base, process.env);
+  } else {
+    for (const key of config.envPassthrough) {
+      const val = process.env[key];
+      if (val !== undefined) base[key] = val;
+    }
   }
-  const env: NodeJS.ProcessEnv = {};
-  for (const key of config.envPassthrough) {
-    const val = process.env[key];
-    if (val !== undefined) env[key] = val;
-  }
-  return { ...env, ...config.env };
+  return { ...base, ...config.envOverrides, ...config.env };
 }
 
 function terminateChildProcess(child: ChildProcess, signalName: NodeJS.Signals): void {
@@ -156,12 +160,13 @@ export interface AcpProbeResult {
   readonly agentName?: string;
   readonly agentVersion?: string;
   readonly protocolVersion?: number;
+  readonly stderr?: string;
 }
 
 /**
  * Resolves whether an executable command exists and is executable in PATH or as an explicit path.
  */
-export async function lookPath(command: string): Promise<string | null> {
+export async function lookPath(command: string, pathEnv?: string): Promise<string | null> {
   const value = command.trim();
   if (!value) return null;
   if (value.includes('/') || value.includes(path.sep)) {
@@ -172,7 +177,7 @@ export async function lookPath(command: string): Promise<string | null> {
       return null;
     }
   }
-  const search = process.env['PATH'] ?? '';
+  const search = pathEnv ?? process.env['PATH'] ?? '';
   for (const dir of search.split(path.delimiter)) {
     if (!dir) continue;
     const candidate = path.join(dir, value);
@@ -193,7 +198,8 @@ export async function probeAcpAgent(
   config: AcpAgentSpawnConfig,
   signal?: AbortSignal,
 ): Promise<AcpProbeResult> {
-  const found = await lookPath(config.command);
+  const pathEnv = config.env?.['PATH'] ?? config.envOverrides?.['PATH'];
+  const found = await lookPath(config.command, pathEnv);
   if (!found) {
     return {
       ok: false,
@@ -218,6 +224,7 @@ export async function probeAcpAgent(
   const client = new AcpClient(endpoint, {
     idleTimeoutMs: config.idleTimeoutMs,
     clientInfo: config.clientInfo,
+    maxLineBytes: config.maxLineBytes,
   });
 
   try {
@@ -232,12 +239,14 @@ export async function probeAcpAgent(
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    const stderr = endpoint.stderrTail();
     const isProto =
       error instanceof HarnixError && error.code === 'ACP_PROTOCOL_ERROR' && msg.includes('protocolVersion');
     return {
       ok: false,
       code: isProto ? 'protocol_version_unsupported' : 'initialize_failed',
-      message: msg,
+      message: stderr && !msg.includes(stderr) ? `${msg}: ${stderr}` : msg,
+      ...(stderr ? { stderr } : {}),
     };
   } finally {
     cleanup();
@@ -249,6 +258,7 @@ interface ActivePrompt {
   readonly handlers: AcpPromptHandlers;
   readonly signal?: AbortSignal;
   cancelled: boolean;
+  pendingPermissions: number;
   waiters: Array<() => void>;
   onActivity: () => void;
   nextActivity: () => Promise<void>;
@@ -267,7 +277,7 @@ export class AcpClient {
 
   constructor(
     private readonly endpoint: AcpEndpoint,
-    options: Pick<AcpAgentSpawnConfig, 'idleTimeoutMs' | 'clientInfo'> = {},
+    options: Pick<AcpAgentSpawnConfig, 'idleTimeoutMs' | 'clientInfo' | 'maxLineBytes'> = {},
   ) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.clientInfo = {
@@ -276,7 +286,7 @@ export class AcpClient {
       version: options.clientInfo?.version ?? '0.1.0',
     };
 
-    this.conn = new JsonRpcConn(endpoint);
+    this.conn = new JsonRpcConn(endpoint, { maxLineBytes: options.maxLineBytes });
     this.conn.setNotificationHandler((method, params) => this.handleNotification(method, params));
     this.conn.setRequestHandler((method, params) => this.handleRequest(method, params));
   }
@@ -286,18 +296,31 @@ export class AcpClient {
   }
 
   async initialize(signal?: AbortSignal): Promise<AcpInitializeResult> {
-    const result = (await this.conn.call(
-      'initialize',
-      {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
+    let result: AcpInitializeResult;
+    try {
+      result = (await this.conn.call(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+          clientInfo: this.clientInfo,
         },
-        clientInfo: this.clientInfo,
-      },
-      signal,
-    )) as AcpInitializeResult;
+        signal,
+      )) as AcpInitializeResult;
+    } catch (error) {
+      const tail = this.endpoint.stderrTail();
+      if (tail) {
+        const baseMsg = error instanceof Error ? error.message : String(error);
+        if (!baseMsg.includes(tail)) {
+          const code = error instanceof HarnixError ? error.code : 'ACP_PROCESS_ERROR';
+          throw new HarnixError(code, `${baseMsg}: ${tail}`, { cause: error });
+        }
+      }
+      throw error;
+    }
 
     if (result.protocolVersion !== 1) {
       throw new HarnixError(
@@ -325,16 +348,39 @@ export class AcpClient {
     return result.sessionId;
   }
 
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly unknown[] = [],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.conn.call(
+      'session/load',
+      { sessionId, cwd: path.resolve(cwd), mcpServers: [...mcpServers] },
+      signal,
+    );
+  }
+
+  async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
+    await this.conn.call('session/set_mode', { sessionId, modeId }, signal);
+  }
+
+  async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
+    await this.conn.call('session/set_model', { sessionId, modelId }, signal);
+  }
+
   async prompt(
     sessionId: string,
     text: string,
     handlers: AcpPromptHandlers = {},
     signal?: AbortSignal,
+    attachments?: readonly HarnessAttachment[],
   ): Promise<string> {
     const active: ActivePrompt = {
       handlers,
       signal,
       cancelled: false,
+      pendingPermissions: 0,
       waiters: [],
       onActivity: () => {
         const list = active.waiters.splice(0);
@@ -358,8 +404,21 @@ export class AcpClient {
       : undefined;
 
     try {
+      const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text }];
+      if (attachments && attachments.length > 0) {
+        for (const att of attachments) {
+          if (att.kind === 'image') {
+            promptBlocks.push({
+              type: 'image',
+              mimeType: att.mimeType,
+              data: att.dataBase64,
+            });
+          }
+        }
+      }
+
       const outcomePromise = this.conn
-        .call('session/prompt', { sessionId, prompt: [{ type: 'text', text }] })
+        .call('session/prompt', { sessionId, prompt: promptBlocks })
         .then(
           (res) => ({
             ok: true as const,
@@ -369,7 +428,7 @@ export class AcpClient {
         );
 
       while (true) {
-        const idle = waitWithCancel(this.idleTimeoutMs);
+        const idle = active.pendingPermissions === 0 ? waitWithCancel(this.idleTimeoutMs) : undefined;
         const racers: Array<
           Promise<
             | { kind: 'outcome'; outcome: Awaited<typeof outcomePromise> }
@@ -380,15 +439,15 @@ export class AcpClient {
         > = [
           outcomePromise.then((outcome) => ({ kind: 'outcome' as const, outcome })),
           active.nextActivity().then(() => ({ kind: 'activity' as const })),
-          idle.promise.then(() => ({ kind: 'idle' as const })),
         ];
+        if (idle) racers.push(idle.promise.then(() => ({ kind: 'idle' as const })));
         if (abortPromise) racers.push(abortPromise);
 
         let race: Awaited<(typeof racers)[number]>;
         try {
           race = await Promise.race(racers);
         } finally {
-          idle.cancel();
+          idle?.cancel();
         }
 
         if (race.kind === 'activity') continue;
@@ -462,11 +521,16 @@ export class AcpClient {
       return { outcome: { outcome: 'cancelled' } };
     }
 
+    active.pendingPermissions += 1;
     active.onActivity();
-    const handler = active.handlers.onPermission ?? allowAllPermissions;
-    const decision = await handler(request, active.signal ?? new AbortController().signal);
-    active.onActivity();
-    return toAcpPermissionResponse(decision, request);
+    try {
+      const handler = active.handlers.onPermission ?? allowAllPermissions;
+      const decision = await handler(request, active.signal ?? new AbortController().signal);
+      return toAcpPermissionResponse(decision, request);
+    } finally {
+      active.pendingPermissions = Math.max(0, active.pendingPermissions - 1);
+      active.onActivity();
+    }
   }
 }
 

@@ -14,7 +14,8 @@
     "@harnix/core": "workspace:*",
     "@harnix/native": "workspace:*",
     "@harnix/pi": "workspace:*",
-    "@harnix/acp": "workspace:*"
+    "@harnix/acp": "workspace:*",
+    "@harnix/tools-web": "workspace:*"
   },
   "scripts": {
     "clean": "rm -rf dist *.tsbuildinfo",

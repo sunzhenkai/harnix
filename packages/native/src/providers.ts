@@ -1,6 +1,8 @@
 import {
   HarnixError,
+  throwIfAborted,
   type HarnessMessage,
+  type HarnessReasoningEffort,
   type HarnessTool,
   type HarnessToolCall,
   type HarnessToolChoice,
@@ -17,10 +19,15 @@ export interface NativeProviderConfig {
   readonly model: string;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   /** Whether to send `stream_options: { include_usage: true }` for OpenAI-compatible endpoints (default: true). */
   readonly includeUsage?: boolean;
   readonly headers?: Record<string, string>;
   readonly fetchFn?: typeof fetch;
+  readonly maxRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly sleepFn?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
 export interface NativeModelTurnInput {
@@ -32,6 +39,8 @@ export interface NativeModelTurnInput {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly toolChoice?: HarnessToolChoice;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly onTextDelta: (text: string) => Promise<void> | void;
   readonly onThoughtDelta: (text: string) => Promise<void> | void;
 }
@@ -39,6 +48,7 @@ export interface NativeModelTurnInput {
 export interface NativeModelTurnResult {
   readonly text: string;
   readonly thinking: string;
+  readonly thinkingSignature?: string;
   readonly toolCalls: readonly HarnessToolCall[];
   readonly usage: HarnessUsage;
   readonly truncated: boolean;
@@ -77,8 +87,23 @@ function toOpenAiMessages(
     out.push({ role: 'system', content: systemPrompt });
   }
   for (const msg of messages) {
-    if (msg.role === 'system' || msg.role === 'user') {
-      out.push({ role: msg.role, content: msg.content });
+    if (msg.role === 'system') {
+      out.push({ role: 'system', content: msg.content });
+    } else if (msg.role === 'user') {
+      if (msg.attachments && msg.attachments.length > 0) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: msg.content },
+            ...msg.attachments.map((att) => ({
+              type: 'image_url',
+              image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` },
+            })),
+          ],
+        });
+      } else {
+        out.push({ role: 'user', content: msg.content });
+      }
     } else if (msg.role === 'assistant') {
       const toolCalls = msg.toolCalls?.map((tc) => ({
         id: tc.id,
@@ -117,11 +142,35 @@ function toAnthropicMessages(messages: readonly HarnessMessage[]): {
       continue;
     }
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content });
+      if (msg.attachments && msg.attachments.length > 0) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: msg.content },
+            ...msg.attachments.map((att) => ({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: att.mimeType,
+                data: att.dataBase64,
+              },
+            })),
+          ],
+        });
+      } else {
+        out.push({ role: 'user', content: msg.content });
+      }
       continue;
     }
     if (msg.role === 'assistant') {
       const blocks: Record<string, unknown>[] = [];
+      if (msg.thinking) {
+        blocks.push({
+          type: 'thinking',
+          thinking: msg.thinking,
+          ...(msg.thinkingSignature ? { signature: msg.thinkingSignature } : {}),
+        });
+      }
       if (msg.content) blocks.push({ type: 'text', text: msg.content });
       for (const tc of msg.toolCalls ?? []) {
         blocks.push({
@@ -153,6 +202,66 @@ function toAnthropicMessages(messages: readonly HarnessMessage[]): {
   return { systemParts, messages: out };
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+
+function parseRetryAfterMs(response: Response): number | undefined {
+  const raw = response.headers.get('retry-after');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+(\.\d+)?$/u.test(trimmed)) return undefined;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.round(seconds * 1000);
+}
+
+function defaultAbortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      try {
+        throwIfAborted(signal);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  config: NativeProviderConfig,
+  signal: AbortSignal,
+): Promise<Response> {
+  const fetchFn = config.fetchFn ?? fetch;
+  const maxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const baseDelayMs = config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const sleepFn = config.sleepFn ?? defaultAbortableSleep;
+
+  let attempt = 0;
+  while (true) {
+    throwIfAborted(signal);
+    const response = await fetchFn(url, init);
+    if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt >= maxRetries) {
+      return response;
+    }
+    const retryAfterMs = parseRetryAfterMs(response);
+    const delayMs = retryAfterMs ?? baseDelayMs * 2 ** attempt;
+    await response.body?.cancel().catch(() => {});
+    attempt += 1;
+    await sleepFn(delayMs, signal);
+  }
+}
+
 async function assertOkResponse(response: Response, provider: NativeProviderKind): Promise<void> {
   if (response.ok) return;
   const text = await response.text().catch(() => '');
@@ -167,10 +276,10 @@ async function assertOkResponse(response: Response, provider: NativeProviderKind
 }
 
 export async function invokeOpenAiCompatibleTurn(input: NativeModelTurnInput): Promise<NativeModelTurnResult> {
-  const fetchFn = input.config.fetchFn ?? fetch;
   const url = normalizeOpenAiEndpoint(input.config.baseUrl);
   const temperature = input.temperature ?? input.config.temperature;
   const maxTokens = input.maxTokens ?? input.config.maxTokens;
+  const reasoningEffort = input.reasoningEffort ?? input.config.reasoningEffort;
   const apiKey = input.config.apiKey.trim();
 
   const buildBody = (includeToolChoice: boolean): Record<string, unknown> => {
@@ -181,6 +290,7 @@ export async function invokeOpenAiCompatibleTurn(input: NativeModelTurnInput): P
       ...(input.config.includeUsage !== false ? { stream_options: { include_usage: true } } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      ...(reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
     };
 
     if (input.tools.length > 0) {
@@ -205,20 +315,30 @@ export async function invokeOpenAiCompatibleTurn(input: NativeModelTurnInput): P
     ...input.config.headers,
   };
 
-  let response = await fetchFn(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(buildBody(true)),
-    signal: input.signal,
-  });
-
-  if (response.status === 400 && input.tools.length > 0 && input.toolChoice) {
-    response = await fetchFn(url, {
+  let response = await fetchWithRetry(
+    url,
+    {
       method: 'POST',
       headers,
-      body: JSON.stringify(buildBody(false)),
+      body: JSON.stringify(buildBody(true)),
       signal: input.signal,
-    });
+    },
+    input.config,
+    input.signal,
+  );
+
+  if (response.status === 400 && input.tools.length > 0 && input.toolChoice) {
+    response = await fetchWithRetry(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildBody(false)),
+        signal: input.signal,
+      },
+      input.config,
+      input.signal,
+    );
   }
 
   await assertOkResponse(response, 'openai-compatible');
@@ -257,9 +377,15 @@ export async function invokeOpenAiCompatibleTurn(input: NativeModelTurnInput): P
     if (choice['finish_reason'] === 'length') truncated = true;
 
     const delta = (choice['delta'] ?? {}) as Record<string, unknown>;
-    if (typeof delta['reasoning_content'] === 'string' && delta['reasoning_content'].length > 0) {
-      thinking += delta['reasoning_content'];
-      await input.onThoughtDelta(delta['reasoning_content']);
+    const reasoningChunk =
+      typeof delta['reasoning_content'] === 'string' && delta['reasoning_content'].length > 0
+        ? delta['reasoning_content']
+        : typeof delta['reasoning'] === 'string' && delta['reasoning'].length > 0
+          ? delta['reasoning']
+          : undefined;
+    if (reasoningChunk) {
+      thinking += reasoningChunk;
+      await input.onThoughtDelta(reasoningChunk);
     }
     if (typeof delta['content'] === 'string' && delta['content'].length > 0) {
       text += delta['content'];
@@ -294,12 +420,12 @@ export async function invokeOpenAiCompatibleTurn(input: NativeModelTurnInput): P
 }
 
 export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<NativeModelTurnResult> {
-  const fetchFn = input.config.fetchFn ?? fetch;
   const url = normalizeAnthropicEndpoint(input.config.baseUrl);
   const converted = toAnthropicMessages(input.messages);
   const system = [input.systemPrompt, ...converted.systemParts].filter(Boolean).join('\n\n');
   const temperature = input.temperature ?? input.config.temperature;
   const maxTokens = input.maxTokens ?? input.config.maxTokens ?? 4096;
+  const thinkingBudgetTokens = input.thinkingBudgetTokens ?? input.config.thinkingBudgetTokens;
   const apiKey = input.config.apiKey.trim();
 
   const buildBody = (includeToolChoice: boolean): Record<string, unknown> => {
@@ -310,6 +436,9 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
       stream: true,
       ...(system ? { system } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
+      ...(thinkingBudgetTokens !== undefined && thinkingBudgetTokens > 0
+        ? { thinking: { type: 'enabled', budget_tokens: thinkingBudgetTokens } }
+        : {}),
     };
 
     if (input.tools.length > 0) {
@@ -334,20 +463,30 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
     ...input.config.headers,
   };
 
-  let response = await fetchFn(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(buildBody(true)),
-    signal: input.signal,
-  });
-
-  if (response.status === 400 && input.tools.length > 0 && input.toolChoice) {
-    response = await fetchFn(url, {
+  let response = await fetchWithRetry(
+    url,
+    {
       method: 'POST',
       headers,
-      body: JSON.stringify(buildBody(false)),
+      body: JSON.stringify(buildBody(true)),
       signal: input.signal,
-    });
+    },
+    input.config,
+    input.signal,
+  );
+
+  if (response.status === 400 && input.tools.length > 0 && input.toolChoice) {
+    response = await fetchWithRetry(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildBody(false)),
+        signal: input.signal,
+      },
+      input.config,
+      input.signal,
+    );
   }
 
   await assertOkResponse(response, 'anthropic');
@@ -357,6 +496,7 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
 
   let text = '';
   let thinking = '';
+  let thinkingSignature = '';
   let truncated = false;
   let inputTokens = 0;
   let outputTokens = 0;
@@ -396,6 +536,8 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
       } else if (delta['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
         thinking += delta['thinking'];
         await input.onThoughtDelta(delta['thinking']);
+      } else if (delta['type'] === 'signature_delta' && typeof delta['signature'] === 'string') {
+        thinkingSignature += delta['signature'];
       } else if (delta['type'] === 'input_json_delta' && typeof delta['partial_json'] === 'string') {
         const entry = toolBuffers.get(index);
         if (entry) entry.args += delta['partial_json'];
@@ -419,6 +561,7 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
   return {
     text,
     thinking,
+    ...(thinkingSignature ? { thinkingSignature } : {}),
     toolCalls,
     usage: {
       inputTokens,

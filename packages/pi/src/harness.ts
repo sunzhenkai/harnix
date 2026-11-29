@@ -23,6 +23,7 @@ import {
   type HarnessSessionOptions,
   type HarnessTool,
   type HarnessToolCall,
+  type HarnessToolChoice,
   type HarnessUsage,
 } from '@harnix/core';
 
@@ -33,6 +34,7 @@ export interface PiModelRoute {
   readonly baseUrl: string;
   readonly modelId: string;
   readonly apiKey: string;
+  readonly headers?: Record<string, string>;
   readonly reasoning?: boolean;
   readonly maxTokens?: number;
   readonly contextWindow?: number;
@@ -44,6 +46,7 @@ export interface PiTurnInput {
   readonly signal: AbortSignal;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly toolChoice?: HarnessToolChoice;
   readonly onTextDelta: (text: string) => Promise<void> | void;
   readonly onThoughtDelta: (text: string) => Promise<void> | void;
 }
@@ -73,7 +76,10 @@ function normalizePiBaseUrl(route: PiModelRoute): string {
   return route.adapterKind === 'anthropic' ? trimmed.replace(/\/v1$/u, '') : trimmed;
 }
 
-export function buildPiModel(route: PiModelRoute): Model<'openai-completions' | 'anthropic-messages'> {
+export function buildPiModel(
+  route: PiModelRoute,
+  options?: { readonly hasImages?: boolean },
+): Model<'openai-completions' | 'anthropic-messages'> {
   return {
     id: route.modelId,
     name: route.modelId,
@@ -81,10 +87,11 @@ export function buildPiModel(route: PiModelRoute): Model<'openai-completions' | 
     provider: route.adapterKind,
     baseUrl: normalizePiBaseUrl(route),
     reasoning: route.reasoning ?? false,
-    input: ['text'],
+    input: options?.hasImages ? ['text', 'image'] : ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: route.contextWindow ?? 128_000,
     maxTokens: route.maxTokens ?? 4_096,
+    ...(route.headers ? { headers: route.headers } : {}),
   };
 }
 
@@ -93,13 +100,32 @@ export function toPiMessages(messages: readonly HarnessMessage[]): PiMessage[] {
   const now = Date.now();
   for (const msg of messages) {
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content, timestamp: now });
+      if (msg.attachments && msg.attachments.length > 0) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: msg.content },
+            ...msg.attachments.map((att) => ({
+              type: 'image' as const,
+              data: att.dataBase64,
+              mimeType: att.mimeType,
+            })),
+          ],
+          timestamp: now,
+        });
+      } else {
+        out.push({ role: 'user', content: msg.content, timestamp: now });
+      }
     } else if (msg.role === 'system') {
       out.push({ role: 'user', content: `[System]\n${msg.content}`, timestamp: now });
     } else if (msg.role === 'assistant') {
       const content: AssistantMessage['content'] = [];
       if (msg.thinking) {
-        content.push({ type: 'thinking', thinking: msg.thinking });
+        content.push({
+          type: 'thinking',
+          thinking: msg.thinking,
+          ...(msg.thinkingSignature ? { thinkingSignature: msg.thinkingSignature } : {}),
+        });
       }
       if (msg.content) {
         content.push({ type: 'text', text: msg.content });
@@ -157,14 +183,30 @@ export const defaultPiTurnInvoker: PiTurnInvoker = async ({
   signal,
   temperature,
   maxTokens,
+  toolChoice,
   onTextDelta,
   onThoughtDelta,
 }) => {
-  const model = buildPiModel(route);
+  const hasImages = context.messages.some(
+    (msg) =>
+      msg.role === 'user' &&
+      Array.isArray(msg.content) &&
+      msg.content.some((part) => part.type === 'image'),
+  );
+  const model = buildPiModel(route, { hasImages });
+  const mappedToolChoice =
+    toolChoice && (context.tools?.length ?? 0) > 0
+      ? route.adapterKind === 'anthropic' && toolChoice === 'required'
+        ? 'any'
+        : toolChoice
+      : undefined;
+
   const eventStream = piStream(model, context, {
     apiKey: route.apiKey,
     maxTokens: maxTokens ?? route.maxTokens ?? 4_096,
     ...(temperature !== undefined ? { temperature } : {}),
+    ...(route.headers ? { headers: route.headers } : {}),
+    ...(mappedToolChoice !== undefined ? { toolChoice: mappedToolChoice } : {}),
     signal,
   });
 
@@ -255,7 +297,11 @@ export class PiHarness implements Harness {
     const piTools = toPiTools(tools);
     const piConversation: PiMessage[] = toPiMessages([
       ...(request.history ?? []),
-      { role: 'user', content: request.input },
+      {
+        role: 'user',
+        content: request.input,
+        ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
+      },
     ]);
     let lastAssistantMessage: AssistantMessage | undefined;
 
@@ -268,7 +314,7 @@ export class PiHarness implements Harness {
       defaultMaxToolCallsPerTurn: this.options.maxToolCallsPerTurn,
       request,
       options: runOptions,
-      invokeTurn: async ({ signal, temperature, maxTokens, onTextDelta, onThoughtDelta }) => {
+      invokeTurn: async ({ signal, temperature, maxTokens, toolChoice, onTextDelta, onThoughtDelta }) => {
         const result = await this.invoker({
           route: this.options.route,
           context: {
@@ -279,6 +325,7 @@ export class PiHarness implements Harness {
           signal,
           temperature,
           maxTokens,
+          toolChoice,
           onTextDelta,
           onThoughtDelta,
         });

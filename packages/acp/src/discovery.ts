@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -111,6 +112,14 @@ export interface LocalAgentPreset {
   readonly configDirs: readonly string[];
   readonly defaultEnvPassthrough: readonly string[];
   readonly installHint: string;
+  readonly installCommand?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
+  readonly fallbackCommand?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
 }
 
 export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
@@ -123,7 +132,15 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     cliCommand: 'claude',
     configDirs: ['~/.claude'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'ANTHROPIC_API_KEY'],
-    installHint: 'npx -y @zed-industries/claude-agent-acp',
+    installHint: 'npm install -g @zed-industries/claude-agent-acp',
+    installCommand: {
+      command: 'npm',
+      args: ['install', '-g', '@zed-industries/claude-agent-acp'],
+    },
+    fallbackCommand: {
+      command: 'npx',
+      args: ['-y', '@zed-industries/claude-agent-acp'],
+    },
   },
   {
     id: 'codex',
@@ -134,7 +151,15 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     cliCommand: 'codex',
     configDirs: ['~/.codex'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'OPENAI_API_KEY'],
-    installHint: 'npx -y @zed-industries/codex-acp',
+    installHint: 'npm install -g @zed-industries/codex-acp',
+    installCommand: {
+      command: 'npm',
+      args: ['install', '-g', '@zed-industries/codex-acp'],
+    },
+    fallbackCommand: {
+      command: 'npx',
+      args: ['-y', '@zed-industries/codex-acp'],
+    },
   },
   {
     id: 'opencode',
@@ -146,6 +171,10 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     configDirs: ['~/.config/opencode', '~/.opencode'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'],
     installHint: 'npm install -g opencode-ai',
+    installCommand: {
+      command: 'npm',
+      args: ['install', '-g', 'opencode-ai'],
+    },
   },
   {
     id: 'gemini-cli',
@@ -157,6 +186,10 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     configDirs: ['~/.gemini'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'],
     installHint: 'npm install -g @google/gemini-cli',
+    installCommand: {
+      command: 'npm',
+      args: ['install', '-g', '@google/gemini-cli'],
+    },
   },
   {
     id: 'deepseek-harness',
@@ -168,6 +201,10 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     configDirs: ['~/.deepseek'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'DEEPSEEK_API_KEY'],
     installHint: 'pip install deepseek-harness',
+    installCommand: {
+      command: 'pip',
+      args: ['install', 'deepseek-harness'],
+    },
   },
   {
     id: 'goose',
@@ -179,6 +216,10 @@ export const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
     configDirs: ['~/.config/goose'],
     defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'],
     installHint: 'brew install block/tap/goose',
+    installCommand: {
+      command: 'brew',
+      args: ['install', 'block/tap/goose'],
+    },
   },
 ];
 
@@ -196,6 +237,7 @@ export interface DiscoveredLocalAgent {
   readonly configDirFound: boolean;
   readonly suggestedEntry: AcpAgentEntry;
   readonly installHint: string;
+  readonly canAutoInstall: boolean;
 }
 
 export interface DiscoverLocalAgentsOptions {
@@ -229,11 +271,11 @@ export async function discoverLocalAgents(
 
   const results: DiscoveredLocalAgent[] = [];
   for (const preset of presets) {
+    const sameBinary = preset.cliCommand === preset.acpCommand;
     const resolvedCommand = await lookup(preset.acpCommand, pathEnv);
-    const resolvedCliPath =
-      preset.cliCommand === preset.acpCommand
-        ? resolvedCommand
-        : await lookup(preset.cliCommand, pathEnv);
+    const resolvedCliPath = sameBinary
+      ? resolvedCommand
+      : await lookup(preset.cliCommand, pathEnv);
 
     let configDirFound = false;
     for (const dir of preset.configDirs) {
@@ -245,9 +287,17 @@ export async function discoverLocalAgents(
 
     const status: DiscoveredAgentStatus = resolvedCommand
       ? 'ready'
-      : resolvedCliPath || configDirFound
+      : !sameBinary && (resolvedCliPath || configDirFound)
         ? 'cli_only'
         : 'not_found';
+
+    const suggestedEnabled = Boolean(resolvedCommand || preset.fallbackCommand);
+    const suggestedCommand = resolvedCommand ?? preset.fallbackCommand?.command ?? preset.acpCommand;
+    const suggestedArgs = resolvedCommand
+      ? [...preset.acpArgs]
+      : preset.fallbackCommand
+        ? [...preset.fallbackCommand.args]
+        : [...preset.acpArgs];
 
     results.push({
       id: preset.id,
@@ -260,12 +310,13 @@ export async function discoverLocalAgents(
       resolvedCliPath,
       configDirFound,
       installHint: preset.installHint,
+      canAutoInstall: Boolean(preset.installCommand),
       suggestedEntry: {
         id: preset.id,
         name: preset.name,
-        enabled: status === 'ready',
-        command: resolvedCommand ?? preset.acpCommand,
-        args: [...preset.acpArgs],
+        enabled: suggestedEnabled,
+        command: suggestedCommand,
+        args: suggestedArgs,
         envPassthrough: [...preset.defaultEnvPassthrough],
         cwdPolicy: 'workspace',
         initTimeoutMs: 30_000,
@@ -284,6 +335,194 @@ export async function discoverLocalAgents(
   }
 
   return results;
+}
+
+export type ExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options: { timeout?: number; env?: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export interface InstallLocalAgentOptions {
+  readonly presets?: readonly LocalAgentPreset[];
+  readonly homeDir?: string;
+  readonly pathEnv?: string;
+  readonly timeoutMs?: number;
+  readonly lookPathFn?: (command: string, pathEnv?: string) => Promise<string | null>;
+  readonly resolvePathFn?: (options: ResolveLoginShellPathOptions) => Promise<string>;
+  readonly execFileFn?: ExecFileFn;
+  readonly accessFn?: (targetPath: string, mode?: number) => Promise<void>;
+}
+
+export interface InstallLocalAgentResult {
+  readonly ok: boolean;
+  readonly presetId: string;
+  readonly alreadyInstalled?: boolean;
+  readonly resolvedCommand?: string | null;
+  readonly message: string;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly installHint?: string;
+}
+
+async function defaultExecFileFn(
+  file: string,
+  args: readonly string[],
+  options: { timeout?: number; env?: NodeJS.ProcessEnv },
+): Promise<{ stdout: string; stderr: string }> {
+  const res = await execFileAsync(file, [...args], {
+    timeout: options.timeout,
+    env: options.env,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return {
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+    stderr: typeof res.stderr === 'string' ? res.stderr : '',
+  };
+}
+
+/**
+ * Installs a preset ACP adapter using its configured package manager command (without shell=true)
+ * and resolves the installed executable path.
+ */
+export async function installLocalAgentAdapter(
+  presetId: string,
+  options: InstallLocalAgentOptions = {},
+): Promise<InstallLocalAgentResult> {
+  const presets = options.presets ?? LOCAL_AGENT_PRESETS;
+  const preset = presets.find((p) => p.id === presetId);
+  if (!preset) {
+    return {
+      ok: false,
+      presetId,
+      message: `未找到内置 Agent 预设: ${presetId}`,
+    };
+  }
+  if (!preset.installCommand) {
+    return {
+      ok: false,
+      presetId,
+      message: `${preset.name} 暂不支持自动安装，请手动执行：${preset.installHint}`,
+      installHint: preset.installHint,
+    };
+  }
+
+  const homeDir = options.homeDir ?? os.homedir();
+  const resolvePath = options.resolvePathFn ?? resolveLoginShellPath;
+  const lookup = options.lookPathFn ?? lookPath;
+  const execFn = options.execFileFn ?? defaultExecFileFn;
+  const accessFn = options.accessFn ?? access;
+  const timeoutMs = options.timeoutMs ?? 120_000;
+
+  const initialPath = options.pathEnv ?? (await resolvePath({ forceRefresh: true, homeDir }));
+  const existing = await lookup(preset.acpCommand, initialPath);
+  if (existing) {
+    return {
+      ok: true,
+      presetId,
+      alreadyInstalled: true,
+      resolvedCommand: existing,
+      message: `${preset.name} ACP 适配器已安装`,
+    };
+  }
+
+  const installerPath = await lookup(preset.installCommand.command, initialPath);
+  if (!installerPath) {
+    return {
+      ok: false,
+      presetId,
+      message: `未在 PATH 中找到 ${preset.installCommand.command}，请先安装或手动执行：${preset.installHint}`,
+      installHint: preset.installHint,
+    };
+  }
+
+  const execEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PATH: initialPath,
+  };
+
+  let installStdout = '';
+  let installStderr = '';
+  try {
+    const out = await execFn(installerPath, preset.installCommand.args, {
+      timeout: timeoutMs,
+      env: execEnv,
+    });
+    installStdout = out.stdout;
+    installStderr = out.stderr;
+  } catch (error) {
+    const err = error as { message?: string; stdout?: string; stderr?: string };
+    const stderr = typeof err.stderr === 'string' ? err.stderr.trim() : '';
+    const stdout = typeof err.stdout === 'string' ? err.stdout.trim() : '';
+    return {
+      ok: false,
+      presetId,
+      message: `自动安装 ${preset.name} 失败：${err.message ?? String(error)}`,
+      ...(stdout ? { stdout } : {}),
+      ...(stderr ? { stderr } : {}),
+      installHint: preset.installHint,
+    };
+  }
+
+  if (preset.installCommand.command === 'npm') {
+    const misePath = await lookup('mise', initialPath);
+    if (misePath) {
+      await execFn(misePath, ['reshim'], { timeout: 10_000, env: execEnv }).catch(() => {});
+    }
+  }
+
+  const freshPath = options.pathEnv ?? (await resolvePath({ forceRefresh: true, homeDir }));
+  let resolvedCommand = await lookup(preset.acpCommand, freshPath);
+
+  if (!resolvedCommand && preset.installCommand.command === 'npm') {
+    try {
+      const prefixOut = await execFn(installerPath, ['prefix', '-g'], {
+        timeout: 10_000,
+        env: execEnv,
+      });
+      const prefix = prefixOut.stdout.trim();
+      if (prefix) {
+        const candidates =
+          process.platform === 'win32'
+            ? [path.join(prefix, `${preset.acpCommand}.cmd`), path.join(prefix, preset.acpCommand)]
+            : [path.join(prefix, 'bin', preset.acpCommand)];
+        for (const candidate of candidates) {
+          try {
+            await accessFn(candidate, constants.X_OK);
+            resolvedCommand = candidate;
+            break;
+          } catch {
+            // keep trying
+          }
+        }
+      }
+    } catch {
+      // ignore npm prefix lookup error
+    }
+  }
+
+  if (resolvedCommand) {
+    return {
+      ok: true,
+      presetId,
+      alreadyInstalled: false,
+      resolvedCommand,
+      ...(installStdout ? { stdout: installStdout } : {}),
+      ...(installStderr ? { stderr: installStderr } : {}),
+      message: `已安装 ${preset.name} ACP 适配器`,
+    };
+  }
+
+  return {
+    ok: false,
+    presetId,
+    resolvedCommand: null,
+    ...(installStdout ? { stdout: installStdout } : {}),
+    ...(installStderr ? { stderr: installStderr } : {}),
+    message: `安装命令已执行，但在 PATH 中仍未找到 ${preset.acpCommand}，请检查 PATH 后重试`,
+    installHint: preset.installHint,
+  };
 }
 
 export interface AcpRegistryEntry {

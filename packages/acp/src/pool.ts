@@ -4,6 +4,7 @@ import { AcpHarness, type AcpHarnessOptions } from './harness.js';
 
 export interface AcpPoolEntryOverrides {
   readonly cwd?: string;
+  readonly env?: Record<string, string>;
   readonly mcpServers?: readonly unknown[];
   readonly maxConcurrentSessions?: number;
   readonly clientInfo?: AcpAgentSpawnConfig['clientInfo'];
@@ -37,6 +38,7 @@ function computeConfigFingerprint(
     promptTimeoutMs: agent.promptTimeoutMs,
     idleTimeoutMs: agent.idleTimeoutMs,
     cwd: overrides.cwd ?? null,
+    env: overrides.env ?? null,
     mcpServers: overrides.mcpServers ?? null,
     maxConcurrentSessions: overrides.maxConcurrentSessions ?? null,
   });
@@ -65,6 +67,7 @@ export class AcpAgentPool {
         envPassthrough: agent.envPassthrough,
         ...(agent.envOverrides ? { envOverrides: agent.envOverrides } : {}),
         ...(overrides.cwd !== undefined ? { cwd: overrides.cwd } : {}),
+        ...(overrides.env ? { env: overrides.env } : {}),
         ...(overrides.mcpServers !== undefined ? { mcpServers: overrides.mcpServers } : {}),
         initTimeoutMs: agent.initTimeoutMs,
         promptTimeoutMs: agent.promptTimeoutMs,

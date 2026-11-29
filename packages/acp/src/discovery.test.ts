@@ -5,6 +5,7 @@ import {
   createAcpAgentPool,
   discoverLocalAgents,
   fetchAcpRegistry,
+  installLocalAgentAdapter,
   LOCAL_AGENT_PRESETS,
   resolveLoginShellPath,
   type AcpEndpoint,
@@ -101,17 +102,97 @@ describe('@harnix/acp discovery & pool', () => {
     expect(claude?.resolvedCommand).toBe('/usr/local/bin/claude-agent-acp');
     expect(claude?.suggestedEntry.enabled).toBe(true);
     expect(claude?.suggestedEntry.permission.mode).toBe('ask');
+    expect(claude?.canAutoInstall).toBe(true);
 
     expect(codex?.status).toBe('cli_only');
     expect(codex?.resolvedCommand).toBeNull();
     expect(codex?.resolvedCliPath).toBe('/usr/local/bin/codex');
-    expect(codex?.suggestedEntry.enabled).toBe(false);
+    expect(codex?.installHint).toContain('npm install -g @zed-industries/codex-acp');
+    expect(codex?.suggestedEntry.enabled).toBe(true);
+    expect(codex?.suggestedEntry.command).toBe('npx');
+    expect(codex?.suggestedEntry.args).toEqual(['-y', '@zed-industries/codex-acp']);
+    expect(codex?.canAutoInstall).toBe(true);
 
-    expect(gemini?.status).toBe('cli_only');
+    // gemini-cli shares cliCommand and acpCommand: ~/.gemini alone must not report cli_only
+    expect(gemini?.status).toBe('not_found');
     expect(gemini?.configDirFound).toBe(true);
 
     expect(goose?.status).toBe('not_found');
     expect(goose?.installHint).toBeTruthy();
+  });
+
+  it('installs ACP adapter via installLocalAgentAdapter (already installed, npm + mise reshim, prefix fallback, errors)', async () => {
+    // 1. Already installed
+    const already = await installLocalAgentAdapter('claude-code', {
+      pathEnv: '/usr/local/bin',
+      lookPathFn: async (cmd) => (cmd === 'claude-agent-acp' ? '/usr/local/bin/claude-agent-acp' : null),
+    });
+    expect(already.ok).toBe(true);
+    expect(already.alreadyInstalled).toBe(true);
+    expect(already.resolvedCommand).toBe('/usr/local/bin/claude-agent-acp');
+
+    // 2. Installs via npm, runs mise reshim, and resolves from refreshed PATH
+    let installed = false;
+    const calls: Array<{ file: string; args: readonly string[] }> = [];
+    const okInstall = await installLocalAgentAdapter('codex', {
+      homeDir: '/home/tester',
+      resolvePathFn: async () => '/usr/local/bin:/home/tester/.local/share/mise/shims',
+      lookPathFn: async (cmd) => {
+        if (cmd === 'codex-acp') return installed ? '/home/tester/.local/share/mise/shims/codex-acp' : null;
+        if (cmd === 'npm') return '/usr/local/bin/npm';
+        if (cmd === 'mise') return '/usr/local/bin/mise';
+        return null;
+      },
+      execFileFn: async (file, args) => {
+        calls.push({ file, args });
+        if (file === '/usr/local/bin/npm' && args[0] === 'install') {
+          installed = true;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    expect(okInstall.ok).toBe(true);
+    expect(okInstall.alreadyInstalled).toBe(false);
+    expect(okInstall.resolvedCommand).toBe('/home/tester/.local/share/mise/shims/codex-acp');
+    expect(calls).toEqual([
+      { file: '/usr/local/bin/npm', args: ['install', '-g', '@zed-industries/codex-acp'] },
+      { file: '/usr/local/bin/mise', args: ['reshim'] },
+    ]);
+
+    // 3. Falls back to npm prefix -g when PATH lookup still misses
+    const prefixInstall = await installLocalAgentAdapter('claude-code', {
+      pathEnv: '/usr/local/bin',
+      lookPathFn: async (cmd) => (cmd === 'npm' ? '/usr/local/bin/npm' : null),
+      execFileFn: async (_file, args) => {
+        if (args[0] === 'prefix') return { stdout: '/opt/node\n', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+      accessFn: async (target) => {
+        if (target !== '/opt/node/bin/claude-agent-acp') throw new Error('ENOENT');
+      },
+    });
+    expect(prefixInstall.ok).toBe(true);
+    expect(prefixInstall.resolvedCommand).toBe('/opt/node/bin/claude-agent-acp');
+
+    // 4. Missing npm or failing install returns structured error
+    const missingNpm = await installLocalAgentAdapter('codex', {
+      pathEnv: '/usr/bin',
+      lookPathFn: async () => null,
+    });
+    expect(missingNpm.ok).toBe(false);
+    expect(missingNpm.message).toContain('npm');
+
+    const failedInstall = await installLocalAgentAdapter('codex', {
+      pathEnv: '/usr/local/bin',
+      lookPathFn: async (cmd) => (cmd === 'npm' ? '/usr/local/bin/npm' : null),
+      execFileFn: async () => {
+        const err = new Error('exit 1') as Error & { stderr: string };
+        err.stderr = 'EACCES permission denied';
+        throw err;
+      },
+    });
+    expect(failedInstall.ok).toBe(false);
+    expect(failedInstall.stderr).toContain('EACCES');
   });
 
   it('fetches ACP registry and falls back gracefully on error or invalid payload', async () => {

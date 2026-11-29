@@ -8,7 +8,8 @@
     { "path": "../core" },
     { "path": "../native" },
     { "path": "../pi" },
-    { "path": "../acp" }
+    { "path": "../acp" },
+    { "path": "../tools-web" }
   ],
   "include": ["src/**/*.ts"],
   "exclude": ["src/**/*.test.ts"]

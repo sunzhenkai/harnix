@@ -31,6 +31,7 @@ export interface ToolLoopTurnContext {
 export interface ToolLoopTurnOutput {
   readonly text: string;
   readonly thinking: string;
+  readonly thinkingSignature?: string;
   readonly toolCalls: readonly HarnessToolCall[];
   readonly usage: HarnessUsage;
   readonly truncated: boolean;
@@ -77,7 +78,13 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
   const onPermission = runOptions.onPermission ?? allowAllPermissions;
   const onDebug = runOptions.onDebug;
 
-  const generatedMessages: HarnessMessage[] = [{ role: 'user', content: request.input }];
+  const generatedMessages: HarnessMessage[] = [
+    {
+      role: 'user',
+      content: request.input,
+      ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
+    },
+  ];
 
   let turns = 0;
   let totalToolCalls = 0;
@@ -172,6 +179,7 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
         role: 'assistant',
         content: turnResult.text,
         ...(turnResult.thinking ? { thinking: turnResult.thinking } : {}),
+        ...(turnResult.thinkingSignature ? { thinkingSignature: turnResult.thinkingSignature } : {}),
         ...(effectiveToolCalls.length > 0 ? { toolCalls: effectiveToolCalls } : {}),
       };
       generatedMessages.push(assistantMsg);
@@ -187,7 +195,43 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
         break;
       }
 
-      for (const call of effectiveToolCalls) {
+      const executeCall = async (
+        call: HarnessToolCall,
+      ): Promise<{ content: string; isError: boolean; durationMs: number }> => {
+        const tool = toolMap.get(call.name);
+        const toolStartedAt = Date.now();
+        let content: string;
+        let isError = false;
+        if (!tool) {
+          content = `Unknown tool: ${call.name}`;
+          isError = true;
+        } else {
+          try {
+            const executed = await tool.execute(call.arguments, {
+              runId,
+              sessionId: request.sessionId,
+              signal,
+              emitUpdate: async (message, data) => {
+                await emitter.emit({
+                  type: 'tool.updated',
+                  toolCallId: call.id,
+                  toolName: call.name,
+                  title: message,
+                  ...(data !== undefined ? { output: data } : {}),
+                });
+              },
+            });
+            content = executed.content;
+            isError = executed.isError ?? false;
+          } catch (toolErr) {
+            content = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            isError = true;
+          }
+        }
+        return { content, isError, durationMs: Date.now() - toolStartedAt };
+      };
+
+      const authorizeCall = async (call: HarnessToolCall): Promise<string | undefined> => {
         throwIfAborted(signal);
         if (totalToolCalls >= maxToolCalls) {
           throw new HarnixError('BUDGET_EXHAUSTED', `Exceeded maxToolCalls limit (${maxToolCalls})`);
@@ -207,82 +251,58 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
           requestId: permRequest.requestId,
           decision,
         });
-
         if (decision.outcome !== 'allow') {
-          const denialContent = decision.reason || `Tool '${call.name}' execution ${decision.outcome}`;
-          const toolMsg: HarnessMessage = {
-            role: 'tool',
-            toolCallId: call.id,
-            toolName: call.name,
-            content: denialContent,
-            isError: true,
-          };
-          generatedMessages.push(toolMsg);
-          config.onToolMessage?.(toolMsg);
-          onDebug?.({
-            step: stepName,
-            phase: 'tool_result',
-            message: `${call.name} denied`,
-            payload: { tool_name: call.name, denied: true, reason: denialContent },
-          });
-          await emitter.emit({
-            type: 'tool.completed',
-            toolCallId: call.id,
-            toolName: call.name,
-            content: denialContent,
-            isError: true,
-          });
-          continue;
+          return decision.reason || `Tool '${call.name}' execution ${decision.outcome}`;
         }
+        return undefined;
+      };
 
-        await emitter.emit({
-          type: 'tool.started',
+      const recordDenied = async (call: HarnessToolCall, denialContent: string): Promise<void> => {
+        const toolMsg: HarnessMessage = {
+          role: 'tool',
           toolCallId: call.id,
           toolName: call.name,
-          input: call.arguments,
+          content: denialContent,
+          isError: true,
+        };
+        generatedMessages.push(toolMsg);
+        config.onToolMessage?.(toolMsg);
+        onDebug?.({
+          step: stepName,
+          phase: 'tool_result',
+          message: `${call.name} denied`,
+          payload: { tool_name: call.name, denied: true, reason: denialContent },
         });
+        await emitter.emit({
+          type: 'tool.completed',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: denialContent,
+          isError: true,
+        });
+      };
 
-        const tool = toolMap.get(call.name);
-        const toolStartedAt = Date.now();
-        let content: string;
-        let isError = false;
-        if (!tool) {
-          content = `Unknown tool: ${call.name}`;
-          isError = true;
-        } else {
-          try {
-            const executed = await tool.execute(call.arguments, {
-              runId,
-              sessionId: request.sessionId,
-              signal,
-            });
-            content = executed.content;
-            isError = executed.isError ?? false;
-          } catch (toolErr) {
-            content = toolErr instanceof Error ? toolErr.message : String(toolErr);
-            isError = true;
-          }
-        }
-        const durationMs = Date.now() - toolStartedAt;
-
+      const recordExecuted = async (
+        call: HarnessToolCall,
+        outcome: { content: string; isError: boolean; durationMs: number },
+      ): Promise<void> => {
         onDebug?.({
           step: stepName,
           phase: 'tool_result',
           message: `${call.name} executed`,
           payload: {
             tool_name: call.name,
-            duration_ms: durationMs,
-            is_error: isError,
-            result_chars: content.length,
+            duration_ms: outcome.durationMs,
+            is_error: outcome.isError,
+            result_chars: outcome.content.length,
           },
         });
-
         const toolMsg: HarnessMessage = {
           role: 'tool',
           toolCallId: call.id,
           toolName: call.name,
-          content,
-          isError,
+          content: outcome.content,
+          isError: outcome.isError,
         };
         generatedMessages.push(toolMsg);
         config.onToolMessage?.(toolMsg);
@@ -290,9 +310,64 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
           type: 'tool.completed',
           toolCallId: call.id,
           toolName: call.name,
-          content,
-          isError,
+          content: outcome.content,
+          isError: outcome.isError,
         });
+      };
+
+      if (request.parallelToolCalls && effectiveToolCalls.length > 1) {
+        const authorizations: Array<{ call: HarnessToolCall; denialContent?: string }> = [];
+        for (const call of effectiveToolCalls) {
+          const denialContent = await authorizeCall(call);
+          authorizations.push({ call, denialContent });
+        }
+
+        for (const entry of authorizations) {
+          if (entry.denialContent === undefined) {
+            await emitter.emit({
+              type: 'tool.started',
+              toolCallId: entry.call.id,
+              toolName: entry.call.name,
+              input: entry.call.arguments,
+            });
+          }
+        }
+
+        const outcomes = await Promise.all(
+          authorizations.map(async (entry) => {
+            if (entry.denialContent !== undefined) {
+              return { kind: 'denied' as const, call: entry.call, denialContent: entry.denialContent };
+            }
+            const executed = await executeCall(entry.call);
+            return { kind: 'executed' as const, call: entry.call, executed };
+          }),
+        );
+
+        for (const outcome of outcomes) {
+          if (outcome.kind === 'denied') {
+            await recordDenied(outcome.call, outcome.denialContent);
+          } else {
+            await recordExecuted(outcome.call, outcome.executed);
+          }
+        }
+      } else {
+        for (const call of effectiveToolCalls) {
+          const denialContent = await authorizeCall(call);
+          if (denialContent !== undefined) {
+            await recordDenied(call, denialContent);
+            continue;
+          }
+
+          await emitter.emit({
+            type: 'tool.started',
+            toolCallId: call.id,
+            toolName: call.name,
+            input: call.arguments,
+          });
+
+          const executed = await executeCall(call);
+          await recordExecuted(call, executed);
+        }
       }
     }
 

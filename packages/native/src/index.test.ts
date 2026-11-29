@@ -200,4 +200,156 @@ describe('@harnix/native', () => {
     expect(bodies[1]?.['temperature']).toBe(0.3);
     expect(bodies[1]?.['max_tokens']).toBe(256);
   });
+
+  it('supports OpenAI multimodal attachments, reasoningEffort, and delta.reasoning', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const sseBody = [
+      `data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'step 1' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'looks good' } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const harness = new NativeHarness({
+      provider: {
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'o3-mini',
+        fetchFn: mockFetch,
+      },
+    });
+
+    const result = await harness.run({
+      input: 'what is this?',
+      reasoningEffort: 'high',
+      attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'iVBOR' }],
+    });
+
+    expect(result.text).toBe('looks good');
+    expect(result.thinking).toBe('step 1');
+    expect(bodies[0]?.['reasoning_effort']).toBe('high');
+    const messages = bodies[0]?.['messages'] as Array<{ role: string; content: unknown }>;
+    expect(messages[0]?.content).toEqual([
+      { type: 'text', text: 'what is this?' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBOR' } },
+    ]);
+  });
+
+  it('supports Anthropic thinking budget, signature_delta replay, and image blocks', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let turn = 0;
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      turn += 1;
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      if (turn === 1) {
+        const sse = [
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_123' } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_1', name: 'echo' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"x":1}' } })}\n\n`,
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const sse = [
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } })}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const harness = new NativeHarness({
+      provider: {
+        kind: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant',
+        model: 'claude-sonnet-4',
+        fetchFn: mockFetch,
+      },
+    });
+
+    const result = await harness.run({
+      input: 'analyze image',
+      thinkingBudgetTokens: 2048,
+      attachments: [{ kind: 'image', mimeType: 'image/jpeg', dataBase64: '/9j/' }],
+      tools: [{ name: 'echo', description: 'echo', parameters: {}, execute: () => ({ content: 'ok' }) }],
+    });
+
+    expect(result.text).toBe('done');
+    expect(bodies[0]?.['thinking']).toEqual({ type: 'enabled', budget_tokens: 2048 });
+    const firstUser = (bodies[0]?.['messages'] as Array<{ role: string; content: unknown }>)[0];
+    expect(firstUser?.content).toEqual([
+      { type: 'text', text: 'analyze image' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/' } },
+    ]);
+    const secondTurnMsgs = bodies[1]?.['messages'] as Array<{ role: string; content: unknown[] }>;
+    expect(secondTurnMsgs[1]?.content[0]).toEqual({
+      type: 'thinking',
+      thinking: 'hmm',
+      signature: 'sig_123',
+    });
+  });
+
+  it('retries transient HTTP 429/503 with Retry-After and backoff, and aborts on AbortSignal', async () => {
+    const delays: number[] = [];
+    let attempts = 0;
+
+    const mockFetch: typeof fetch = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response('rate limited', { status: 429, headers: { 'retry-after': '2' } });
+      }
+      if (attempts === 2) {
+        return new Response('unavailable', { status: 503 });
+      }
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'recovered' } }] })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    };
+
+    const harness = new NativeHarness({
+      provider: {
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-test',
+        fetchFn: mockFetch,
+        retryBaseDelayMs: 100,
+        sleepFn: async (ms) => {
+          delays.push(ms);
+        },
+      },
+    });
+
+    const result = await harness.run({ input: 'retry me' });
+    expect(result.text).toBe('recovered');
+    expect(attempts).toBe(3);
+    expect(delays).toEqual([2000, 200]);
+
+    const ac = new AbortController();
+    const abortHarness = new NativeHarness({
+      provider: {
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-test',
+        fetchFn: async () => {
+          ac.abort();
+          return new Response('rate limited', { status: 429 });
+        },
+        retryBaseDelayMs: 100,
+      },
+    });
+    await expect(abortHarness.run({ input: 'abort' }, { signal: ac.signal })).rejects.toMatchObject({
+      code: 'CANCELLED',
+    });
+  });
 });

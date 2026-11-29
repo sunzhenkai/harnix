@@ -55,7 +55,11 @@ export class NativeHarness implements Harness {
     const tools = request.tools ?? this.options.defaultTools ?? [];
     const conversation: HarnessMessage[] = [
       ...(request.history ?? []),
-      { role: 'user', content: request.input },
+      {
+        role: 'user',
+        content: request.input,
+        ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
+      },
     ];
 
     return runToolLoop({
@@ -77,6 +81,8 @@ export class NativeHarness implements Harness {
           temperature,
           maxTokens,
           toolChoice,
+          reasoningEffort: request.reasoningEffort,
+          thinkingBudgetTokens: request.thinkingBudgetTokens,
           onTextDelta,
           onThoughtDelta,
         }),

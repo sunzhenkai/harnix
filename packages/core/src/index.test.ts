@@ -275,4 +275,183 @@ describe('@harnix/core', () => {
     expect(debugEvents.some((e) => e.phase === 'tool_calls_truncated')).toBe(true);
     expect(debugEvents.some((e) => e.phase === 'tool_result')).toBe(true);
   });
+
+  it('normalizes native reasoningEffort and thinkingBudgetTokens', () => {
+    const normalized = normalizeHarnixSettings({
+      native: {
+        reasoningEffort: 'high',
+        thinkingBudgetTokens: 4096,
+      },
+    });
+    expect(normalized.native.reasoningEffort).toBe('high');
+    expect(normalized.native.thinkingBudgetTokens).toBe(4096);
+
+    expect(() =>
+      normalizeHarnixSettings({ native: { reasoningEffort: 'extreme' } }),
+    ).toThrowError(HarnixError);
+    expect(() =>
+      normalizeHarnixSettings({ native: { thinkingBudgetTokens: -1 } }),
+    ).toThrowError(HarnixError);
+  });
+
+  it('executes parallelToolCalls concurrently with deterministic ordering and tool.updated events', async () => {
+    const events: HarnessEvent[] = [];
+    const active: string[] = [];
+    let maxConcurrent = 0;
+    let turn = 0;
+
+    const result = await runToolLoop({
+      harnessId: 'test',
+      request: {
+        input: 'parallel',
+        parallelToolCalls: true,
+        tools: [
+          {
+            name: 'slow',
+            description: 'slow',
+            parameters: {},
+            execute: async (_args, ctx) => {
+              active.push('slow');
+              maxConcurrent = Math.max(maxConcurrent, active.length);
+              await ctx.emitUpdate?.('halfway', { pct: 50 });
+              await new Promise((r) => setTimeout(r, 20));
+              active.splice(active.indexOf('slow'), 1);
+              return { content: 'slow-done' };
+            },
+          },
+          {
+            name: 'fast',
+            description: 'fast',
+            parameters: {},
+            execute: async () => {
+              active.push('fast');
+              maxConcurrent = Math.max(maxConcurrent, active.length);
+              await new Promise((r) => setTimeout(r, 5));
+              active.splice(active.indexOf('fast'), 1);
+              return { content: 'fast-done' };
+            },
+          },
+        ],
+      },
+      options: { onEvent: (e) => void events.push(e) },
+      invokeTurn: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: '',
+            thinking: '',
+            toolCalls: [
+              { id: 'c1', name: 'slow', arguments: {} },
+              { id: 'c2', name: 'fast', arguments: {} },
+            ],
+            usage: {},
+            truncated: false,
+          };
+        }
+        return { text: 'all-done', thinking: '', toolCalls: [], usage: {}, truncated: false };
+      },
+    });
+
+    expect(result.text).toBe('all-done');
+    expect(maxConcurrent).toBe(2);
+    const completedIds = events
+      .filter((e): e is Extract<HarnessEvent, { type: 'tool.completed' }> => e.type === 'tool.completed')
+      .map((e) => e.toolCallId);
+    expect(completedIds).toEqual(['c1', 'c2']);
+    expect(
+      events.some((e) => e.type === 'tool.updated' && e.toolCallId === 'c1' && e.title === 'halfway'),
+    ).toBe(true);
+  });
+
+  it('forwards attachments through InMemoryHarnessSession', async () => {
+    const seenAttachments: unknown[] = [];
+    const mockHarness: Harness = {
+      capabilities: { id: 'mock', name: 'Mock', version: '0.1.0', supported: ['sessions'] },
+      async run(req) {
+        seenAttachments.push(req.attachments);
+        return {
+          runId: 'r_att',
+          sessionId: req.sessionId,
+          text: 'saw image',
+          stopReason: 'completed',
+          messages: [],
+          usage: { turns: 1 },
+        };
+      },
+      stream(req, opts) {
+        return streamFromRun(req, opts, (r) => this.run(r, opts));
+      },
+    };
+
+    const session = new InMemoryHarnessSession(mockHarness);
+    const att = [{ kind: 'image' as const, mimeType: 'image/png', dataBase64: 'AAAA', name: 'a.png' }];
+    await session.send('describe', { attachments: att });
+    expect(seenAttachments[0]).toEqual(att);
+    const firstMsg = session.history()[0];
+    expect(firstMsg?.role === 'user' && firstMsg.attachments).toEqual(att);
+  });
+
+  it('validates ACP permission mode ask and envOverrides secret rejection', () => {
+    const valid = normalizeHarnixSettings({
+      acp: {
+        agents: {
+          claude: {
+            id: 'claude',
+            name: 'Claude Code',
+            enabled: true,
+            command: 'claude-agent-acp',
+            envOverrides: {
+              CLAUDE_MODEL: 'sonnet',
+              NODE_ENV: 'production',
+            },
+            permission: { mode: 'ask', allowRead: true },
+          },
+        },
+      },
+    });
+    expect(valid.acp.agents['claude']?.permission.mode).toBe('ask');
+    expect(valid.acp.agents['claude']?.envOverrides).toEqual({
+      CLAUDE_MODEL: 'sonnet',
+      NODE_ENV: 'production',
+    });
+
+    for (const badKey of ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'MY_SECRET', 'DB_PASSWORD', 'AUTH_HEADER']) {
+      expect(() =>
+        normalizeHarnixSettings({
+          acp: {
+            agents: {
+              a: {
+                id: 'a',
+                name: 'A',
+                command: 'agent',
+                envOverrides: { [badKey]: 'harmless' },
+              },
+            },
+          },
+        }),
+      ).toThrowError(/sensitive environment variable/);
+    }
+
+    for (const badVal of [
+      'sk-1234567890',
+      'ghp_abcdef123456',
+      'Bearer secret-jwt',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
+    ]) {
+      expect(() =>
+        normalizeHarnixSettings({
+          acp: {
+            agents: {
+              a: {
+                id: 'a',
+                name: 'A',
+                command: 'agent',
+                envOverrides: { CUSTOM_FLAG: badVal },
+              },
+            },
+          },
+        }),
+      ).toThrowError(/credential-like values/);
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { HarnixError } from './errors.js';
 import type { HarnessPermissionMode } from './permissions.js';
-import type { HarnessCapability } from './types.js';
+import type { HarnessCapability, HarnessReasoningEffort } from './types.js';
 
 export const HARNESS_KINDS = ['native', 'pi', 'acp'] as const;
 export type HarnessKind = (typeof HARNESS_KINDS)[number];
@@ -37,6 +37,8 @@ export interface NativeHarnessSettings {
   readonly model?: string;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly maxTurns: number;
   readonly maxToolCalls: number;
   readonly maxToolCallsPerTurn: number;
@@ -59,7 +61,7 @@ export interface PiHarnessSettings {
 }
 
 export interface AcpAgentPermissionSettings {
-  readonly mode: 'auto';
+  readonly mode: 'auto' | 'ask';
   readonly allowRead: boolean;
   readonly allowSearch: boolean;
   readonly allowFetch: boolean;
@@ -74,6 +76,7 @@ export interface AcpAgentEntry {
   readonly command: string;
   readonly args: readonly string[];
   readonly envPassthrough: readonly string[];
+  readonly envOverrides?: Readonly<Record<string, string>>;
   readonly cwdPolicy: 'workspace' | 'session';
   readonly initTimeoutMs: number;
   readonly promptTimeoutMs: number;
@@ -128,6 +131,8 @@ export interface HarnessHealthCheckResult {
 }
 
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SENSITIVE_ENV_KEY_PATTERN =
+  /(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE_KEY)($|_)/i;
 const CREDENTIAL_FLAGS = new Set([
   '--token',
   '--api-key',
@@ -219,6 +224,15 @@ function normalizePermissionMode(value: unknown, fallback: HarnessPermissionMode
   return fallback;
 }
 
+function normalizeReasoningEffort(value: unknown): HarnessReasoningEffort | undefined {
+  const raw = asOptionalNonEmptyString(value);
+  if (raw === undefined) return undefined;
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  throw invalidConfig('native.reasoningEffort', 'must be low, medium, or high');
+}
+
 function normalizeHarnessKind(value: unknown, fallback: HarnessKind): HarnessKind {
   if (typeof value === 'string' && (HARNESS_KINDS as readonly string[]).includes(value)) {
     return value as HarnessKind;
@@ -291,8 +305,23 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
     }
 
     const permModeRaw = asString(permObj['mode'], 'auto');
-    if (permModeRaw !== 'auto') {
-      throw invalidConfig(`acp.agents.${id}.permission.mode`, 'must be auto');
+    if (permModeRaw !== 'auto' && permModeRaw !== 'ask') {
+      throw invalidConfig(`acp.agents.${id}.permission.mode`, 'must be auto or ask');
+    }
+
+    let envOverrides: Record<string, string> | undefined;
+    if (agentObj['envOverrides'] !== undefined) {
+      const rawOverrides = asRecord(agentObj['envOverrides']);
+      if (!rawOverrides) {
+        throw invalidConfig(`acp.agents.${id}.envOverrides`, 'must be an object of string values');
+      }
+      envOverrides = {};
+      for (const [envKey, envVal] of Object.entries(rawOverrides)) {
+        if (typeof envVal !== 'string') {
+          throw invalidConfig(`acp.agents.${id}.envOverrides.${envKey}`, 'must be a string');
+        }
+        envOverrides[envKey] = envVal;
+      }
     }
 
     agents[id] = {
@@ -302,12 +331,13 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
       command: asString(agentObj['command']),
       args: asStringArray(agentObj['args'], []),
       envPassthrough: asStringArray(agentObj['envPassthrough'], ['PATH', 'HOME', 'LANG']),
+      ...(envOverrides !== undefined ? { envOverrides } : {}),
       cwdPolicy: cwdRaw,
       initTimeoutMs: asNumber(agentObj['initTimeoutMs'], 30_000) || 30_000,
       promptTimeoutMs: asNumber(agentObj['promptTimeoutMs'], 600_000) || 600_000,
       idleTimeoutMs: asNumber(agentObj['idleTimeoutMs'], 120_000) || 120_000,
       permission: {
-        mode: 'auto',
+        mode: permModeRaw,
         allowRead: asBoolean(permObj['allowRead'], false),
         allowSearch: asBoolean(permObj['allowSearch'], false),
         allowFetch: asBoolean(permObj['allowFetch'], false),
@@ -332,6 +362,12 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
         : {}),
       ...(asOptionalNumber(rawNative['maxTokens']) !== undefined
         ? { maxTokens: asOptionalNumber(rawNative['maxTokens']) }
+        : {}),
+      ...(normalizeReasoningEffort(rawNative['reasoningEffort']) !== undefined
+        ? { reasoningEffort: normalizeReasoningEffort(rawNative['reasoningEffort']) }
+        : {}),
+      ...(asOptionalNumber(rawNative['thinkingBudgetTokens']) !== undefined
+        ? { thinkingBudgetTokens: asOptionalNumber(rawNative['thinkingBudgetTokens']) }
         : {}),
       maxTurns: asNumber(rawNative['maxTurns'], defaults.native.maxTurns),
       maxToolCalls: asNumber(rawNative['maxToolCalls'], defaults.native.maxToolCalls),
@@ -451,6 +487,17 @@ export function validateHarnixSettings(settings: HarnixSettings): void {
   if (settings.native.maxTokens !== undefined) {
     checkRange(settings.native.maxTokens, 1, 200_000, 'native.maxTokens');
   }
+  if (
+    settings.native.reasoningEffort !== undefined &&
+    settings.native.reasoningEffort !== 'low' &&
+    settings.native.reasoningEffort !== 'medium' &&
+    settings.native.reasoningEffort !== 'high'
+  ) {
+    throw invalidConfig('native.reasoningEffort', 'must be low, medium, or high');
+  }
+  if (settings.native.thinkingBudgetTokens !== undefined) {
+    checkRange(settings.native.thinkingBudgetTokens, 0, 200_000, 'native.thinkingBudgetTokens');
+  }
   checkRange(settings.native.maxTurns, 1, 64, 'native.maxTurns');
   checkRange(settings.native.maxToolCalls, 1, 256, 'native.maxToolCalls');
   checkRange(settings.native.maxToolCallsPerTurn, 1, 32, 'native.maxToolCallsPerTurn');
@@ -500,6 +547,31 @@ export function validateHarnixSettings(settings: HarnixSettings): void {
       }
       seenEnv.add(envName);
     });
+
+    if (agent.envOverrides) {
+      for (const [envKey, envVal] of Object.entries(agent.envOverrides)) {
+        const overridePath = `${prefix}.envOverrides.${envKey}`;
+        if (!envKey || !ENV_NAME_PATTERN.test(envKey)) {
+          throw invalidConfig(overridePath, 'must match ^[A-Za-z_][A-Za-z0-9_]*$');
+        }
+        if (SENSITIVE_ENV_KEY_PATTERN.test(envKey)) {
+          throw invalidConfig(
+            overridePath,
+            'sensitive environment variable names are not allowed in envOverrides; use envPassthrough instead',
+          );
+        }
+        if (hasCredentialShape(envVal)) {
+          throw invalidConfig(
+            overridePath,
+            'credential-like values are not allowed in envOverrides; use envPassthrough instead',
+          );
+        }
+      }
+    }
+
+    if (agent.permission.mode !== 'auto' && agent.permission.mode !== 'ask') {
+      throw invalidConfig(`${prefix}.permission.mode`, 'must be auto or ask');
+    }
 
     checkRange(agent.initTimeoutMs, 1_000, 120_000, `${prefix}.initTimeoutMs`);
     checkRange(agent.promptTimeoutMs, 5_000, 3_600_000, `${prefix}.promptTimeoutMs`);

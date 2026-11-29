@@ -1,9 +1,10 @@
+import { PassThrough } from 'node:stream';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isHarnixError, type HarnessDebugEvent, type HarnessEvent } from '@harnix/core';
-import { AcpHarness, probeAcpAgent } from './index.js';
+import { AcpHarness, JsonRpcConn, probeAcpAgent } from './index.js';
 
 const MOCK_ACP_SCRIPT = `
 import readline from 'node:readline';
@@ -182,7 +183,10 @@ describe('@harnix/acp', () => {
       onPermission: () => ({ outcome: 'deny', optionId: 'reject_once' }),
     });
     expect(second.text).toBe(`ACP turn 2 (denied) cwd=${sessionCwd} mcp=1: again`);
-    expect(session.history()).toHaveLength(4);
+    expect(session.history()).toHaveLength(8);
+    expect(session.history().some((m) => m.role === 'tool' && m.content === 'ok')).toBe(true);
+    expect(first.metadata?.['acpSessionId']).toBe('remote_sess_1');
+    expect(harness.getRemoteSessionId(session.id)).toBe('remote_sess_1');
 
     await session.close();
     await harness.close();
@@ -293,5 +297,170 @@ rl.on('line', (line) => {
     expect(res.text).toBe('recovered');
     expect(debugEvents.some((e) => e.phase === 'acp_process_restart')).toBe(true);
     await harness.close();
+  });
+
+  it('does not hit idleTimeoutMs while awaiting HITL permission decision', async () => {
+    const { agentFile } = await writeMockAgent();
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 60 },
+    });
+
+    const result = await harness.run(
+      { input: 'hitl-wait' },
+      {
+        onPermission: async () => {
+          await new Promise((r) => setTimeout(r, 150));
+          return { outcome: 'allow', optionId: 'allow_once' };
+        },
+      },
+    );
+
+    expect(result.text).toContain('hitl-wait');
+    expect(result.text).toContain('(allowed)');
+    await harness.close();
+  });
+
+  it('supports session/load resume with fallback, attachments, and command/mode/config events', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-v2-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'v2-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+let activeSid = '';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'v2-agent', version: '2.0' }
+      }
+    });
+  } else if (msg.method === 'session/load') {
+    if (msg.params.sessionId === 'bad_sid') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'session expired' } });
+    } else {
+      activeSid = msg.params.sessionId;
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    }
+  } else if (msg.method === 'session/new') {
+    activeSid = 'fresh_sid';
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: activeSid } });
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'plan', description: 'Create plan', input: { hint: 'goal' } }]
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'current_mode_update', currentModeId: 'architect' } }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'config_option_update', configOptions: [{ id: 'model', value: 'sonnet' }] } }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'sid=' + sid + ' blocks=' + msg.params.prompt.length + ' prompt=' + msg.params.prompt[0].text }
+        }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile] },
+    });
+    const events: HarnessEvent[] = [];
+    const resumed = await harness.run(
+      {
+        input: 'continue',
+        history: [{ role: 'user', content: 'old' }],
+        attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }],
+        metadata: { acpSessionId: 'saved_sid_42' },
+      },
+      { onEvent: (e) => void events.push(e) },
+    );
+
+    expect(resumed.text).toBe('sid=saved_sid_42 blocks=2 prompt=continue');
+    expect(resumed.metadata?.['acpSessionId']).toBe('saved_sid_42');
+    expect(events.some((e) => e.type === 'agent.commands_updated' && e.commands[0]?.name === 'plan')).toBe(true);
+    expect(events.some((e) => e.type === 'agent.mode_updated' && e.modeId === 'architect')).toBe(true);
+    expect(events.some((e) => e.type === 'agent.config_updated' && e.options.length === 1)).toBe(true);
+
+    const fallback = await harness.run({
+      input: 'retry',
+      history: [{ role: 'user', content: 'old' }],
+      metadata: { acpSessionId: 'bad_sid' },
+    });
+    expect(fallback.metadata?.['acpSessionId']).toBe('fresh_sid');
+    expect(fallback.text).toContain('[Conversation History]');
+    await harness.close();
+  });
+
+  it('includes stderr tail in probeAcpAgent failure diagnostics', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-probe-err-'));
+    tempDirs.push(dir);
+    const badScript = path.join(dir, 'bad-agent.mjs');
+    await fs.writeFile(
+      badScript,
+      `process.stderr.write('missing ANTHROPIC_API_KEY\\n'); process.exit(1);`,
+      'utf8',
+    );
+
+    const probe = await probeAcpAgent({ command: process.execPath, args: [badScript] });
+    expect(probe.ok).toBe(false);
+    expect(probe.code).toBe('initialize_failed');
+    expect(probe.stderr).toContain('missing ANTHROPIC_API_KEY');
+    expect(probe.message).toContain('missing ANTHROPIC_API_KEY');
+  });
+
+  it('handles JSON-RPC lines larger than 1 MiB and respects maxLineBytes', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const conn = new JsonRpcConn({ stdin, stdout });
+
+    const notifications: unknown[] = [];
+    conn.setNotificationHandler((_method, params) => notifications.push(params));
+
+    const bigText = 'x'.repeat(1_500_000);
+    stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { text: bigText } })}\n`);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(notifications).toHaveLength(1);
+    expect((notifications[0] as { text: string }).text.length).toBe(1_500_000);
+
+    const smallStdin = new PassThrough();
+    const smallStdout = new PassThrough();
+    const smallConn = new JsonRpcConn({ stdin: smallStdin, stdout: smallStdout }, { maxLineBytes: 128 });
+    const callPromise = smallConn.call('initialize', {});
+    smallStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { pad: 'y'.repeat(200) } })}\n`);
+    await expect(callPromise).rejects.toThrowError(/128 byte limit/);
   });
 });

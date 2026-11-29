@@ -2,6 +2,7 @@ import type { HarnixError } from './errors.js';
 import type {
   HarnessPlanEntry,
   HarnessRunResult,
+  HarnessSlashCommand,
   HarnessUsage,
   PermissionDecision,
   PermissionRequest,
@@ -41,6 +42,12 @@ export type HarnessEvent =
       readonly isError?: boolean;
     })
   | (HarnessEventBase & { readonly type: 'plan.updated'; readonly entries: readonly HarnessPlanEntry[] })
+  | (HarnessEventBase & {
+      readonly type: 'agent.commands_updated';
+      readonly commands: readonly HarnessSlashCommand[];
+    })
+  | (HarnessEventBase & { readonly type: 'agent.mode_updated'; readonly modeId: string })
+  | (HarnessEventBase & { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] })
   | (HarnessEventBase & { readonly type: 'permission.requested'; readonly request: PermissionRequest })
   | (HarnessEventBase & {
       readonly type: 'permission.resolved';
@@ -78,6 +85,9 @@ export type HarnessEventPayload =
       readonly isError?: boolean;
     }
   | { readonly type: 'plan.updated'; readonly entries: readonly HarnessPlanEntry[] }
+  | { readonly type: 'agent.commands_updated'; readonly commands: readonly HarnessSlashCommand[] }
+  | { readonly type: 'agent.mode_updated'; readonly modeId: string }
+  | { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] }
   | { readonly type: 'permission.requested'; readonly request: PermissionRequest }
   | {
       readonly type: 'permission.resolved';

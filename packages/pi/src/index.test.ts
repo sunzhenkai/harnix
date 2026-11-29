@@ -184,4 +184,94 @@ describe('@harnix/pi', () => {
     expect(seenTemp).toBe(0.15);
     expect(seenMaxTokens).toBe(777);
   });
+
+  it('maps image attachments, headers, and toolChoice to Pi AI', async () => {
+    const modelWithImg = buildPiModel(
+      {
+        adapterKind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        modelId: 'gpt-4o',
+        apiKey: 'sk-test',
+        headers: { 'x-custom': 'yes' },
+      },
+      { hasImages: true },
+    );
+    expect(modelWithImg.input).toEqual(['text', 'image']);
+    expect(modelWithImg.headers).toEqual({ 'x-custom': 'yes' });
+
+    const msgs = toPiMessages([
+      {
+        role: 'user',
+        content: 'see image',
+        attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }],
+      },
+      {
+        role: 'assistant',
+        content: 'ok',
+        thinking: 'thought',
+        thinkingSignature: 'sig_1',
+      },
+    ]);
+    expect(msgs[0]?.role).toBe('user');
+    expect(msgs[0]?.content).toEqual([
+      { type: 'text', text: 'see image' },
+      { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+    ]);
+    expect(msgs[1]?.role === 'assistant' && msgs[1].content[0]).toEqual({
+      type: 'thinking',
+      thinking: 'thought',
+      thinkingSignature: 'sig_1',
+    });
+
+    let capturedBody: Record<string, unknown> = {};
+    let capturedHeader: string | string[] | undefined;
+    const srv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = http.createServer((req, res) => {
+        capturedHeader = req.headers['x-pi-header'];
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          capturedBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'c1',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'gpt-4o',
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.end('data: [DONE]\n\n');
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected TCP');
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () => new Promise((done) => server.close(() => done())),
+        });
+      });
+    });
+    cleanups.push(srv.close);
+
+    const harness = new PiHarness({
+      route: {
+        adapterKind: 'openai-compatible',
+        baseUrl: `${srv.url}/v1`,
+        modelId: 'gpt-4o',
+        apiKey: 'sk-test',
+        headers: { 'x-pi-header': 'forwarded' },
+      },
+    });
+    const res = await harness.run({
+      input: 'check',
+      toolChoice: 'required',
+      tools: [{ name: 'ping', description: 'ping', parameters: { type: 'object' }, execute: () => ({ content: 'ok' }) }],
+    });
+    expect(res.text).toBe('hi');
+    expect(capturedHeader).toBe('forwarded');
+    expect(capturedBody['tool_choice']).toBe('required');
+  });
 });

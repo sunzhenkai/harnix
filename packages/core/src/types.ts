@@ -110,6 +110,12 @@ export type PermissionHandler = (
   signal: AbortSignal,
 ) => Promise<PermissionDecision> | PermissionDecision;
 
+export interface HarnessSlashCommand {
+  readonly name: string;
+  readonly description?: string;
+  readonly inputHint?: string;
+}
+
 export interface HarnessPlanEntry {
   readonly content: string;
   readonly priority?: string;
@@ -187,6 +193,7 @@ export interface HarnessRunResult {
   readonly stopReason: HarnessStopReason;
   readonly messages: readonly HarnessMessage[];
   readonly usage: HarnessUsage;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface HarnessSessionOptions {

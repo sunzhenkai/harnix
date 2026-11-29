@@ -390,4 +390,68 @@ describe('@harnix/core', () => {
     const firstMsg = session.history()[0];
     expect(firstMsg?.role === 'user' && firstMsg.attachments).toEqual(att);
   });
+
+  it('validates ACP permission mode ask and envOverrides secret rejection', () => {
+    const valid = normalizeHarnixSettings({
+      acp: {
+        agents: {
+          claude: {
+            id: 'claude',
+            name: 'Claude Code',
+            enabled: true,
+            command: 'claude-agent-acp',
+            envOverrides: {
+              CLAUDE_MODEL: 'sonnet',
+              NODE_ENV: 'production',
+            },
+            permission: { mode: 'ask', allowRead: true },
+          },
+        },
+      },
+    });
+    expect(valid.acp.agents['claude']?.permission.mode).toBe('ask');
+    expect(valid.acp.agents['claude']?.envOverrides).toEqual({
+      CLAUDE_MODEL: 'sonnet',
+      NODE_ENV: 'production',
+    });
+
+    for (const badKey of ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'MY_SECRET', 'DB_PASSWORD', 'AUTH_HEADER']) {
+      expect(() =>
+        normalizeHarnixSettings({
+          acp: {
+            agents: {
+              a: {
+                id: 'a',
+                name: 'A',
+                command: 'agent',
+                envOverrides: { [badKey]: 'harmless' },
+              },
+            },
+          },
+        }),
+      ).toThrowError(/sensitive environment variable/);
+    }
+
+    for (const badVal of [
+      'sk-1234567890',
+      'ghp_abcdef123456',
+      'Bearer secret-jwt',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
+    ]) {
+      expect(() =>
+        normalizeHarnixSettings({
+          acp: {
+            agents: {
+              a: {
+                id: 'a',
+                name: 'A',
+                command: 'agent',
+                envOverrides: { CUSTOM_FLAG: badVal },
+              },
+            },
+          },
+        }),
+      ).toThrowError(/credential-like values/);
+    }
+  });
 });

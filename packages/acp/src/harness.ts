@@ -16,7 +16,10 @@ import {
   type HarnessRunResult,
   type HarnessSession,
   type HarnessSessionOptions,
+  type HarnessSessionSendOptions,
   type HarnessStopReason,
+  type HarnessToolCall,
+  type HarnessToolMessage,
   type HarnessUsage,
 } from '@harnix/core';
 import {
@@ -97,6 +100,14 @@ export class AcpHarness implements Harness {
     return this.connections.size < this.maxConcurrentSessions;
   }
 
+  getRemoteSessionId(sessionId: string): string | undefined {
+    return this.connections.get(sessionId)?.remoteSessionId;
+  }
+
+  listSessionIds(): readonly string[] {
+    return [...this.connections.keys()];
+  }
+
   async run(request: HarnessRunRequest, runOptions: HarnessRunOptions = {}): Promise<HarnessRunResult> {
     if (!request.input.trim()) {
       throw new HarnixError('INVALID_REQUEST', 'HarnessRunRequest.input must not be empty');
@@ -114,16 +125,22 @@ export class AcpHarness implements Harness {
       await emitter.emit({ type: 'run.started', harnessId: this.capabilities.id });
 
       const targetCwd = request.cwd ?? this.options.agent.cwd;
+      const requestedAcpSessionId =
+        typeof request.metadata?.['acpSessionId'] === 'string' && request.metadata['acpSessionId'].trim()
+          ? request.metadata['acpSessionId'].trim()
+          : undefined;
       const runAttempt = async (): Promise<{
         text: string;
         thinking: string;
         usage: HarnessUsage;
         rawStopReason: string;
         hasToken: boolean;
+        toolCalls: HarnessToolCall[];
+        toolMessages: HarnessToolMessage[];
       }> => {
         conn = request.sessionId
-          ? await this.getOrCreateConnection(request.sessionId, targetCwd, signal)
-          : await this.openConnection(targetCwd, signal);
+          ? await this.getOrCreateConnection(request.sessionId, targetCwd, signal, requestedAcpSessionId)
+          : await this.openConnection(targetCwd, signal, requestedAcpSessionId);
 
         const promptText = conn.historyReplayed
           ? request.input
@@ -134,6 +151,8 @@ export class AcpHarness implements Harness {
         let thinking = '';
         let hasToken = false;
         let usage: HarnessUsage = { turns: 1, toolCalls: 0 };
+        const toolCalls: HarnessToolCall[] = [];
+        const toolMessages: HarnessToolMessage[] = [];
         const pendingEvents: Promise<unknown>[] = [];
 
         const enqueueEmit = (p: Promise<unknown>) => {
@@ -150,6 +169,15 @@ export class AcpHarness implements Harness {
             enqueueEmit(emitter.emit({ type: 'thought.delta', text: event.text }));
           } else if (event.kind === 'tool_call') {
             usage = { ...usage, toolCalls: (usage.toolCalls ?? 0) + 1 };
+            const args =
+              event.toolRawInput && typeof event.toolRawInput === 'object' && !Array.isArray(event.toolRawInput)
+                ? (event.toolRawInput as Record<string, unknown>)
+                : {};
+            toolCalls.push({
+              id: event.toolCallId || `tc_${toolCalls.length + 1}`,
+              name: event.toolName,
+              arguments: args,
+            });
             enqueueEmit(
               emitter.emit({
                 type: 'tool.started',
@@ -167,6 +195,13 @@ export class AcpHarness implements Harness {
                   : event.toolRawOutput !== undefined
                     ? JSON.stringify(event.toolRawOutput)
                     : event.toolStatus;
+              toolMessages.push({
+                role: 'tool',
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                content: output,
+                ...(event.toolStatus === 'failed' ? { isError: true } : {}),
+              });
               enqueueEmit(
                 emitter.emit({
                   type: 'tool.completed',
@@ -193,6 +228,12 @@ export class AcpHarness implements Harness {
           } else if (event.kind === 'usage' && event.usage) {
             usage = { ...usage, ...event.usage };
             enqueueEmit(emitter.emit({ type: 'usage.updated', usage }));
+          } else if (event.kind === 'available_commands') {
+            enqueueEmit(emitter.emit({ type: 'agent.commands_updated', commands: event.commands ?? [] }));
+          } else if (event.kind === 'current_mode') {
+            enqueueEmit(emitter.emit({ type: 'agent.mode_updated', modeId: event.modeId ?? '' }));
+          } else if (event.kind === 'config_options') {
+            enqueueEmit(emitter.emit({ type: 'agent.config_updated', options: event.configOptions ?? [] }));
           }
         };
 
@@ -217,9 +258,10 @@ export class AcpHarness implements Harness {
             promptText,
             { onEvent: onAcpEvent, onPermission },
             signal,
+            request.attachments,
           );
           await Promise.all(pendingEvents);
-          return { text, thinking, usage, rawStopReason, hasToken };
+          return { text, thinking, usage, rawStopReason, hasToken, toolCalls, toolMessages };
         } catch (err) {
           await Promise.all(pendingEvents).catch(() => {});
           if (hasToken) {
@@ -255,21 +297,34 @@ export class AcpHarness implements Harness {
         }
       }
 
+      const messages: HarnessMessage[] = [
+        {
+          role: 'user',
+          content: request.input,
+          ...(request.attachments && request.attachments.length > 0
+            ? { attachments: request.attachments }
+            : {}),
+        },
+        ...(outcome.toolCalls.length > 0
+          ? [{ role: 'assistant' as const, content: '', toolCalls: outcome.toolCalls }]
+          : []),
+        ...outcome.toolMessages,
+        {
+          role: 'assistant',
+          content: outcome.text,
+          ...(outcome.thinking ? { thinking: outcome.thinking } : {}),
+        },
+      ];
+
       const result: HarnessRunResult = {
         runId,
         ...(request.sessionId !== undefined ? { sessionId: request.sessionId } : {}),
         text: outcome.text,
         ...(outcome.thinking ? { thinking: outcome.thinking } : {}),
         stopReason: mapAcpStopReason(outcome.rawStopReason),
-        messages: [
-          { role: 'user', content: request.input },
-          {
-            role: 'assistant',
-            content: outcome.text,
-            ...(outcome.thinking ? { thinking: outcome.thinking } : {}),
-          },
-        ],
+        messages,
         usage: outcome.usage,
+        ...(conn ? { metadata: { acpSessionId: conn.remoteSessionId } } : {}),
       };
       await emitter.emit({ type: 'run.completed', result });
       return result;
@@ -305,13 +360,14 @@ export class AcpHarness implements Harness {
 
     return {
       id: sessionId,
-      send: async (input, runOptions) => {
+      send: async (input, runOptions?: HarnessSessionSendOptions) => {
         ensureOpen();
         const result = await this.run(
           {
             sessionId,
             ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
             input,
+            ...(runOptions?.attachments !== undefined ? { attachments: runOptions.attachments } : {}),
             systemPrompt: options.systemPrompt,
             tools: options.tools,
             metadata: options.metadata,
@@ -324,7 +380,7 @@ export class AcpHarness implements Harness {
       stream: async function* (
         this: AcpHarness,
         input: string,
-        runOptions?: HarnessRunOptions,
+        runOptions?: HarnessSessionSendOptions,
       ): AsyncIterable<HarnessEvent> {
         ensureOpen();
         let completed: HarnessRunResult | undefined;
@@ -333,6 +389,7 @@ export class AcpHarness implements Harness {
             sessionId,
             ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
             input,
+            ...(runOptions?.attachments !== undefined ? { attachments: runOptions.attachments } : {}),
             systemPrompt: options.systemPrompt,
             tools: options.tools,
             metadata: options.metadata,
@@ -369,6 +426,7 @@ export class AcpHarness implements Harness {
     sessionId: string,
     cwd: string | undefined,
     signal: AbortSignal,
+    resumeAcpSessionId?: string,
   ): Promise<AcpConnectionState> {
     const existing = this.connections.get(sessionId);
     if (existing) {
@@ -382,7 +440,7 @@ export class AcpHarness implements Harness {
         details: { code: 'concurrency_limit', maxConcurrentSessions: this.maxConcurrentSessions },
       });
     }
-    const created = await this.openConnection(cwd, signal);
+    const created = await this.openConnection(cwd, signal, resumeAcpSessionId);
     this.connections.set(sessionId, created);
     return created;
   }
@@ -390,6 +448,7 @@ export class AcpHarness implements Harness {
   private async openConnection(
     cwd: string | undefined,
     signal: AbortSignal,
+    resumeAcpSessionId?: string,
   ): Promise<AcpConnectionState> {
     const spawnCfg: AcpAgentSpawnConfig = {
       ...this.options.agent,
@@ -399,18 +458,28 @@ export class AcpHarness implements Harness {
     const client = new AcpClient(endpoint, {
       idleTimeoutMs: this.options.agent.idleTimeoutMs,
       clientInfo: this.options.agent.clientInfo,
+      maxLineBytes: this.options.agent.maxLineBytes,
     });
     const { signal: initSignal, cleanup: cleanupInit } = combineSignals(
       signal,
       this.options.agent.initTimeoutMs,
     );
     try {
-      await client.initialize(initSignal);
-      const remoteSessionId = await client.newSession(
-        cwd ?? process.cwd(),
-        this.options.agent.mcpServers ?? [],
-        initSignal,
-      );
+      const initResult = await client.initialize(initSignal);
+      const targetCwd = cwd ?? process.cwd();
+      const mcpServers = this.options.agent.mcpServers ?? [];
+      const supportsLoadSession = initResult.agentCapabilities?.['loadSession'] === true;
+
+      if (resumeAcpSessionId && supportsLoadSession) {
+        try {
+          await client.loadSession(resumeAcpSessionId, targetCwd, mcpServers, initSignal);
+          return { client, remoteSessionId: resumeAcpSessionId, historyReplayed: true };
+        } catch {
+          // Fall back to opening a fresh ACP session and replaying history
+        }
+      }
+
+      const remoteSessionId = await client.newSession(targetCwd, mcpServers, initSignal);
       return { client, remoteSessionId, historyReplayed: false };
     } catch (error) {
       await client.close().catch(() => {});

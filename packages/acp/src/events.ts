@@ -1,4 +1,9 @@
-import type { HarnessPlanEntry, PermissionOption, PermissionRequest } from '@harnix/core';
+import type {
+  HarnessPlanEntry,
+  HarnessSlashCommand,
+  PermissionOption,
+  PermissionRequest,
+} from '@harnix/core';
 
 export interface AcpDecodedEvent {
   readonly kind:
@@ -8,7 +13,10 @@ export interface AcpDecodedEvent {
     | 'tool_call'
     | 'tool_call_update'
     | 'plan'
-    | 'usage';
+    | 'usage'
+    | 'available_commands'
+    | 'current_mode'
+    | 'config_options';
   readonly text: string;
   readonly toolCallId: string;
   readonly toolName: string;
@@ -23,6 +31,9 @@ export interface AcpDecodedEvent {
     readonly outputTokens?: number;
     readonly totalTokens?: number;
   };
+  readonly commands?: readonly HarnessSlashCommand[];
+  readonly modeId?: string;
+  readonly configOptions?: readonly unknown[];
 }
 
 function firstString(obj: Record<string, unknown>, ...keys: string[]): string {
@@ -111,6 +122,48 @@ export function decodeSessionUpdate(raw: unknown): AcpDecodedEvent {
         totalTokens: typeof rawUsage['totalTokens'] === 'number' ? rawUsage['totalTokens'] : undefined,
       },
     };
+  }
+
+  if (updateKind === 'available_commands_update') {
+    const rawCommands = Array.isArray(envelope['availableCommands'])
+      ? envelope['availableCommands']
+      : Array.isArray(envelope['commands'])
+        ? envelope['commands']
+        : [];
+    const commands: HarnessSlashCommand[] = rawCommands
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((cmd) => {
+        const inputObj =
+          cmd['input'] && typeof cmd['input'] === 'object'
+            ? (cmd['input'] as Record<string, unknown>)
+            : undefined;
+        const inputHint =
+          (inputObj ? firstString(inputObj, 'hint') : '') ||
+          firstString(cmd, 'inputHint', 'input_hint') ||
+          undefined;
+        const description = firstString(cmd, 'description') || undefined;
+        return {
+          name: firstString(cmd, 'name'),
+          ...(description ? { description } : {}),
+          ...(inputHint ? { inputHint } : {}),
+        };
+      })
+      .filter((cmd) => cmd.name.length > 0);
+    return { ...base, kind: 'available_commands', commands };
+  }
+
+  if (updateKind === 'current_mode_update') {
+    const modeId = firstString(envelope, 'currentModeId', 'current_mode_id', 'modeId', 'mode_id');
+    return { ...base, kind: 'current_mode', modeId };
+  }
+
+  if (updateKind === 'config_option_update') {
+    const configOptions = Array.isArray(envelope['configOptions'])
+      ? envelope['configOptions']
+      : Array.isArray(envelope['options'])
+        ? envelope['options']
+        : [];
+    return { ...base, kind: 'config_options', configOptions };
   }
 
   return { ...base, kind: 'ignored' };

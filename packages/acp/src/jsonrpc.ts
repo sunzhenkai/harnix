@@ -2,7 +2,11 @@ import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { HarnixError } from '@harnix/core';
 
-const MAX_LINE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+export interface JsonRpcConnOptions {
+  readonly maxLineBytes?: number;
+}
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -38,8 +42,14 @@ export class JsonRpcConn {
   private closeError: Error | null = null;
   private notificationHandler: RpcNotificationHandler | null = null;
   private requestHandler: RpcRequestHandler | null = null;
+  private readonly maxLineBytes: number;
 
-  constructor(private readonly endpoint: JsonRpcStreamEndpoint) {
+  constructor(
+    private readonly endpoint: JsonRpcStreamEndpoint,
+    options: JsonRpcConnOptions = {},
+  ) {
+    this.maxLineBytes =
+      options.maxLineBytes && options.maxLineBytes > 0 ? options.maxLineBytes : DEFAULT_MAX_LINE_BYTES;
     void this.readLoop();
   }
 
@@ -98,8 +108,13 @@ export class JsonRpcConn {
     const rl = createInterface({ input: this.endpoint.stdout, crlfDelay: Infinity });
     try {
       for await (const line of rl) {
-        if (Buffer.byteLength(line) > MAX_LINE_BYTES) {
-          this.fail(new HarnixError('ACP_PROTOCOL_ERROR', 'ACP JSON-RPC line exceeded 1 MiB limit'));
+        if (Buffer.byteLength(line) > this.maxLineBytes) {
+          this.fail(
+            new HarnixError(
+              'ACP_PROTOCOL_ERROR',
+              `ACP JSON-RPC line exceeded ${this.maxLineBytes} byte limit`,
+            ),
+          );
           return;
         }
         if (!line.trim()) continue;

@@ -1,5 +1,12 @@
 import type { AcpAgentEntry } from '@harnix/core';
-import { probeAcpAgent, type AcpAgentSpawnConfig, type AcpProbeResult } from './client.js';
+import {
+  listAcpAgentModels,
+  probeAcpAgent,
+  type AcpAgentSpawnConfig,
+  type AcpListModelsResult,
+  type AcpProbeResult,
+  type AcpSessionModelsState,
+} from './client.js';
 import { AcpHarness, type AcpHarnessOptions } from './harness.js';
 
 export interface AcpPoolEntryOverrides {
@@ -131,6 +138,57 @@ export class AcpAgentPool {
         envPassthrough: agent.envPassthrough,
         ...(agent.envOverrides ? { envOverrides: agent.envOverrides } : {}),
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        initTimeoutMs: agent.initTimeoutMs,
+        idleTimeoutMs: agent.idleTimeoutMs,
+      },
+      options.signal,
+    );
+  }
+
+  getCachedModels(agentId: string): AcpSessionModelsState | undefined {
+    for (const entry of this.pool.values()) {
+      if (entry.agentId !== agentId) continue;
+      const models = entry.harness.getCachedModels();
+      if (models) return models;
+    }
+    return undefined;
+  }
+
+  async setSessionModel(
+    sessionId: string,
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionModelsState | null> {
+    for (const entry of this.pool.values()) {
+      const updated = await entry.harness.setSessionModel(sessionId, modelId, signal);
+      if (updated) return updated;
+    }
+    return null;
+  }
+
+  async listModels(
+    agent: AcpAgentEntry,
+    options: {
+      readonly cwd?: string;
+      readonly env?: Record<string, string>;
+      readonly signal?: AbortSignal;
+      readonly forceRefresh?: boolean;
+    } = {},
+  ): Promise<AcpListModelsResult> {
+    if (!options.forceRefresh) {
+      const cached = this.getCachedModels(agent.id);
+      if (cached && cached.availableModels.length > 0) {
+        return { ok: true, models: cached };
+      }
+    }
+    return listAcpAgentModels(
+      {
+        command: agent.command,
+        args: agent.args,
+        envPassthrough: agent.envPassthrough,
+        ...(agent.envOverrides ? { envOverrides: agent.envOverrides } : {}),
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.env ? { env: options.env } : {}),
         initTimeoutMs: agent.initTimeoutMs,
         idleTimeoutMs: agent.idleTimeoutMs,
       },

@@ -24,9 +24,11 @@ import {
 } from '@harnix/core';
 import {
   AcpClient,
+  extractModelsFromConfigOptions,
   spawnAcpProcess,
   type AcpAgentSpawnConfig,
   type AcpEndpoint,
+  type AcpSessionModelsState,
 } from './client.js';
 import type { AcpDecodedEvent } from './events.js';
 
@@ -43,6 +45,7 @@ interface AcpConnectionState {
   readonly client: AcpClient;
   readonly remoteSessionId: string;
   historyReplayed: boolean;
+  models: AcpSessionModelsState;
 }
 
 function formatHistoryPrompt(
@@ -108,6 +111,77 @@ export class AcpHarness implements Harness {
     return [...this.connections.keys()];
   }
 
+  getSessionModels(sessionId: string): AcpSessionModelsState | undefined {
+    return this.connections.get(sessionId)?.models;
+  }
+
+  getCachedModels(): AcpSessionModelsState | undefined {
+    for (const conn of this.connections.values()) {
+      if (conn.client.isAlive() && (conn.models.availableModels.length > 0 || conn.models.currentModelId)) {
+        return conn.models;
+      }
+    }
+    return undefined;
+  }
+
+  async setSessionModel(
+    sessionId: string,
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionModelsState | null> {
+    const conn = this.connections.get(sessionId);
+    if (!conn || !conn.client.isAlive()) return null;
+    return this.applyModelToConnection(conn, modelId, signal);
+  }
+
+  private async applyModelToConnection(
+    conn: AcpConnectionState,
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionModelsState> {
+    const trimmed = modelId.trim();
+    if (!trimmed) return conn.models;
+
+    let nextFromConfig: AcpSessionModelsState | null = null;
+    if (conn.models.source === 'config_option' && conn.models.configId) {
+      try {
+        const res = await conn.client.setConfigOption(
+          conn.remoteSessionId,
+          conn.models.configId,
+          trimmed,
+          signal,
+        );
+        nextFromConfig = res.models;
+      } catch {
+        await conn.client.setModel(conn.remoteSessionId, trimmed, signal);
+      }
+    } else {
+      try {
+        await conn.client.setModel(conn.remoteSessionId, trimmed, signal);
+      } catch (err) {
+        if (conn.models.source === 'none') {
+          const res = await conn.client.setConfigOption(conn.remoteSessionId, 'model', trimmed, signal);
+          nextFromConfig = res.models;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (nextFromConfig && nextFromConfig.availableModels.length > 0) {
+      conn.models = {
+        ...nextFromConfig,
+        currentModelId: nextFromConfig.currentModelId ?? trimmed,
+      };
+    } else {
+      conn.models = {
+        ...conn.models,
+        currentModelId: trimmed,
+      };
+    }
+    return conn.models;
+  }
+
   async run(request: HarnessRunRequest, runOptions: HarnessRunOptions = {}): Promise<HarnessRunResult> {
     if (!request.input.trim()) {
       throw new HarnixError('INVALID_REQUEST', 'HarnessRunRequest.input must not be empty');
@@ -129,6 +203,10 @@ export class AcpHarness implements Harness {
         typeof request.metadata?.['acpSessionId'] === 'string' && request.metadata['acpSessionId'].trim()
           ? request.metadata['acpSessionId'].trim()
           : undefined;
+      const requestedModel =
+        typeof request.metadata?.['acpModel'] === 'string' && request.metadata['acpModel'].trim()
+          ? request.metadata['acpModel'].trim()
+          : '';
       const runAttempt = async (): Promise<{
         text: string;
         thinking: string;
@@ -141,6 +219,10 @@ export class AcpHarness implements Harness {
         conn = request.sessionId
           ? await this.getOrCreateConnection(request.sessionId, targetCwd, signal, requestedAcpSessionId)
           : await this.openConnection(targetCwd, signal, requestedAcpSessionId);
+
+        if (requestedModel && requestedModel !== conn.models.currentModelId) {
+          await this.applyModelToConnection(conn, requestedModel, signal);
+        }
 
         const promptText = conn.historyReplayed
           ? request.input
@@ -233,6 +315,10 @@ export class AcpHarness implements Harness {
           } else if (event.kind === 'current_mode') {
             enqueueEmit(emitter.emit({ type: 'agent.mode_updated', modeId: event.modeId ?? '' }));
           } else if (event.kind === 'config_options') {
+            const parsedModels = extractModelsFromConfigOptions(event.configOptions ?? []);
+            if (parsedModels && conn) {
+              conn.models = parsedModels;
+            }
             enqueueEmit(emitter.emit({ type: 'agent.config_updated', options: event.configOptions ?? [] }));
           }
         };
@@ -324,7 +410,16 @@ export class AcpHarness implements Harness {
         stopReason: mapAcpStopReason(outcome.rawStopReason),
         messages,
         usage: outcome.usage,
-        ...(conn ? { metadata: { acpSessionId: conn.remoteSessionId } } : {}),
+        ...(conn
+          ? {
+              metadata: {
+                acpSessionId: conn.remoteSessionId,
+                ...(conn.models.availableModels.length > 0 || conn.models.currentModelId
+                  ? { acpModels: conn.models }
+                  : {}),
+              },
+            }
+          : {}),
       };
       await emitter.emit({ type: 'run.completed', result });
       return result;
@@ -472,15 +567,25 @@ export class AcpHarness implements Harness {
 
       if (resumeAcpSessionId && supportsLoadSession) {
         try {
-          await client.loadSession(resumeAcpSessionId, targetCwd, mcpServers, initSignal);
-          return { client, remoteSessionId: resumeAcpSessionId, historyReplayed: true };
+          const loaded = await client.loadSessionWithInfo(resumeAcpSessionId, targetCwd, mcpServers, initSignal);
+          return {
+            client,
+            remoteSessionId: resumeAcpSessionId,
+            historyReplayed: true,
+            models: loaded.models,
+          };
         } catch {
           // Fall back to opening a fresh ACP session and replaying history
         }
       }
 
-      const remoteSessionId = await client.newSession(targetCwd, mcpServers, initSignal);
-      return { client, remoteSessionId, historyReplayed: false };
+      const initInfo = await client.newSessionWithInfo(targetCwd, mcpServers, initSignal);
+      return {
+        client,
+        remoteSessionId: initInfo.sessionId,
+        historyReplayed: false,
+        models: initInfo.models,
+      };
     } catch (error) {
       await client.close().catch(() => {});
       throw error;

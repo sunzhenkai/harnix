@@ -39,6 +39,178 @@ export interface AcpInitializeResult {
   readonly agentInfo?: { readonly name: string; readonly version: string };
 }
 
+export interface AcpModelOption {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly group?: string;
+}
+
+export interface AcpSessionModelsState {
+  readonly currentModelId?: string;
+  readonly availableModels: readonly AcpModelOption[];
+  readonly source: 'config_option' | 'legacy_models' | 'none';
+  readonly configId?: string;
+}
+
+export interface AcpSessionInitInfo {
+  readonly sessionId: string;
+  readonly models: AcpSessionModelsState;
+  readonly configOptions?: readonly unknown[];
+}
+
+export interface AcpListModelsResult {
+  readonly ok: boolean;
+  readonly models: AcpSessionModelsState;
+  readonly message?: string;
+  readonly stderr?: string;
+}
+
+function readTrimmedString(obj: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function pushUniqueModel(
+  seen: Set<string>,
+  out: AcpModelOption[],
+  option: AcpModelOption,
+): void {
+  if (!option.id || seen.has(option.id)) return;
+  seen.add(option.id);
+  out.push(option);
+}
+
+/**
+ * Extracts selectable model options from ACP `configOptions` payloads (`category === 'model'`).
+ */
+export function extractModelsFromConfigOptions(
+  configOptions: readonly unknown[],
+): AcpSessionModelsState | null {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) {
+    return null;
+  }
+
+  const objects = configOptions.filter(
+    (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'),
+  );
+  const modelOption =
+    objects.find((item) => readTrimmedString(item, 'category') === 'model') ??
+    objects.find(
+      (item) =>
+        readTrimmedString(item, 'id') === 'model' &&
+        (readTrimmedString(item, 'type') === 'select' || Array.isArray(item['options'])),
+    );
+
+  if (!modelOption) return null;
+
+  const configId = readTrimmedString(modelOption, 'id') || 'model';
+  const currentModelId = readTrimmedString(modelOption, 'currentValue', 'current_value', 'value') || undefined;
+  const rawOptions = Array.isArray(modelOption['options']) ? modelOption['options'] : [];
+
+  const seen = new Set<string>();
+  const availableModels: AcpModelOption[] = [];
+
+  for (const entry of rawOptions) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (Array.isArray(obj['options'])) {
+      const groupLabel = readTrimmedString(obj, 'name', 'group', 'label') || undefined;
+      for (const sub of obj['options']) {
+        if (!sub || typeof sub !== 'object') continue;
+        const subObj = sub as Record<string, unknown>;
+        const id = readTrimmedString(subObj, 'value', 'id', 'modelId', 'model_id');
+        if (!id) continue;
+        const name = readTrimmedString(subObj, 'name', 'label') || id;
+        const description = readTrimmedString(subObj, 'description') || undefined;
+        pushUniqueModel(seen, availableModels, {
+          id,
+          name,
+          ...(description ? { description } : {}),
+          ...(groupLabel ? { group: groupLabel } : {}),
+        });
+      }
+      continue;
+    }
+
+    const id = readTrimmedString(obj, 'value', 'id', 'modelId', 'model_id');
+    if (!id) continue;
+    const name = readTrimmedString(obj, 'name', 'label') || id;
+    const description = readTrimmedString(obj, 'description') || undefined;
+    pushUniqueModel(seen, availableModels, {
+      id,
+      name,
+      ...(description ? { description } : {}),
+    });
+  }
+
+  if (availableModels.length === 0 && !currentModelId) {
+    return null;
+  }
+
+  return {
+    ...(currentModelId ? { currentModelId } : {}),
+    availableModels,
+    source: 'config_option',
+    configId,
+  };
+}
+
+/**
+ * Extracts model metadata from an ACP `session/new` or `session/load` response payload.
+ */
+export function extractModelsFromSessionPayload(payload: unknown): AcpSessionModelsState {
+  if (!payload || typeof payload !== 'object') {
+    return { availableModels: [], source: 'none' };
+  }
+  const obj = payload as Record<string, unknown>;
+
+  if (Array.isArray(obj['configOptions'])) {
+    const fromConfig = extractModelsFromConfigOptions(obj['configOptions']);
+    if (fromConfig) return fromConfig;
+  }
+
+  const rawModels = obj['models'];
+  if (rawModels && typeof rawModels === 'object' && !Array.isArray(rawModels)) {
+    const modelsObj = rawModels as Record<string, unknown>;
+    const currentModelId = readTrimmedString(modelsObj, 'currentModelId', 'current_model_id') || undefined;
+    const rawList = Array.isArray(modelsObj['availableModels'])
+      ? modelsObj['availableModels']
+      : Array.isArray(modelsObj['available_models'])
+        ? modelsObj['available_models']
+        : [];
+    const seen = new Set<string>();
+    const availableModels: AcpModelOption[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const itemObj = item as Record<string, unknown>;
+      const id = readTrimmedString(itemObj, 'modelId', 'model_id', 'id');
+      if (!id) continue;
+      const name = readTrimmedString(itemObj, 'name') || id;
+      const description = readTrimmedString(itemObj, 'description') || undefined;
+      pushUniqueModel(seen, availableModels, {
+        id,
+        name,
+        ...(description ? { description } : {}),
+      });
+    }
+    if (availableModels.length > 0 || currentModelId) {
+      return {
+        ...(currentModelId ? { currentModelId } : {}),
+        availableModels,
+        source: 'legacy_models',
+      };
+    }
+  }
+
+  return { availableModels: [], source: 'none' };
+}
+
 export interface AcpPromptHandlers {
   readonly onEvent?: (event: AcpDecodedEvent) => void;
   readonly onPermission?: PermissionHandler;
@@ -254,6 +426,68 @@ export async function probeAcpAgent(
   }
 }
 
+/**
+ * Spawns an ACP agent briefly, opens a session, and reads available/current models.
+ */
+export async function listAcpAgentModels(
+  config: AcpAgentSpawnConfig,
+  signal?: AbortSignal,
+): Promise<AcpListModelsResult> {
+  const pathEnv = config.env?.['PATH'] ?? config.envOverrides?.['PATH'];
+  const found = await lookPath(config.command, pathEnv);
+  if (!found) {
+    return {
+      ok: false,
+      models: { availableModels: [], source: 'none' },
+      message: `Command '${config.command}' not found in PATH`,
+    };
+  }
+
+  let endpoint: AcpEndpoint;
+  try {
+    endpoint = spawnAcpProcess(config);
+  } catch (error) {
+    return {
+      ok: false,
+      models: { availableModels: [], source: 'none' },
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const timeoutMs = Math.min(config.initTimeoutMs ?? 30_000, 20_000);
+  const { signal: initSignal, cleanup } = combineSignals(signal, timeoutMs);
+  const client = new AcpClient(endpoint, {
+    idleTimeoutMs: config.idleTimeoutMs,
+    clientInfo: config.clientInfo,
+    maxLineBytes: config.maxLineBytes,
+  });
+
+  try {
+    await client.initialize(initSignal);
+    const info = await client.newSessionWithInfo(
+      config.cwd ?? process.cwd(),
+      config.mcpServers ?? [],
+      initSignal,
+    );
+    return {
+      ok: true,
+      models: info.models,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const stderr = endpoint.stderrTail();
+    return {
+      ok: false,
+      models: { availableModels: [], source: 'none' },
+      message: stderr && !msg.includes(stderr) ? `${msg}: ${stderr}` : msg,
+      ...(stderr ? { stderr } : {}),
+    };
+  } finally {
+    cleanup();
+    await client.close().catch(() => {});
+  }
+}
+
 interface ActivePrompt {
   readonly handlers: AcpPromptHandlers;
   readonly signal?: AbortSignal;
@@ -331,21 +565,51 @@ export class AcpClient {
     return result;
   }
 
+  async newSessionWithInfo(
+    cwd: string,
+    mcpServers: readonly unknown[] = [],
+    signal?: AbortSignal,
+  ): Promise<AcpSessionInitInfo> {
+    const result = (await this.conn.call(
+      'session/new',
+      { cwd: path.resolve(cwd), mcpServers: [...mcpServers] },
+      signal,
+    )) as { sessionId?: string; configOptions?: unknown };
+
+    if (!result.sessionId) {
+      throw new HarnixError('ACP_PROTOCOL_ERROR', 'ACP session/new returned empty sessionId');
+    }
+    return {
+      sessionId: result.sessionId,
+      models: extractModelsFromSessionPayload(result),
+      ...(Array.isArray(result.configOptions) ? { configOptions: result.configOptions } : {}),
+    };
+  }
+
   async newSession(
     cwd: string,
     mcpServers: readonly unknown[] = [],
     signal?: AbortSignal,
   ): Promise<string> {
-    const result = (await this.conn.call(
-      'session/new',
-      { cwd: path.resolve(cwd), mcpServers: [...mcpServers] },
-      signal,
-    )) as { sessionId?: string };
+    const info = await this.newSessionWithInfo(cwd, mcpServers, signal);
+    return info.sessionId;
+  }
 
-    if (!result.sessionId) {
-      throw new HarnixError('ACP_PROTOCOL_ERROR', 'ACP session/new returned empty sessionId');
-    }
-    return result.sessionId;
+  async loadSessionWithInfo(
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly unknown[] = [],
+    signal?: AbortSignal,
+  ): Promise<{ readonly models: AcpSessionModelsState; readonly configOptions?: readonly unknown[] }> {
+    const result = (await this.conn.call(
+      'session/load',
+      { sessionId, cwd: path.resolve(cwd), mcpServers: [...mcpServers] },
+      signal,
+    )) as { configOptions?: unknown } | undefined;
+    return {
+      models: extractModelsFromSessionPayload(result),
+      ...(result && Array.isArray(result.configOptions) ? { configOptions: result.configOptions } : {}),
+    };
   }
 
   async loadSession(
@@ -354,11 +618,7 @@ export class AcpClient {
     mcpServers: readonly unknown[] = [],
     signal?: AbortSignal,
   ): Promise<void> {
-    await this.conn.call(
-      'session/load',
-      { sessionId, cwd: path.resolve(cwd), mcpServers: [...mcpServers] },
-      signal,
-    );
+    await this.loadSessionWithInfo(sessionId, cwd, mcpServers, signal);
   }
 
   async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
@@ -367,6 +627,24 @@ export class AcpClient {
 
   async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
     await this.conn.call('session/set_model', { sessionId, modelId }, signal);
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly configOptions?: readonly unknown[]; readonly models: AcpSessionModelsState | null }> {
+    const result = (await this.conn.call(
+      'session/set_config_option',
+      { sessionId, configId, value },
+      signal,
+    )) as { configOptions?: unknown } | undefined;
+    const configOptions = result && Array.isArray(result.configOptions) ? result.configOptions : undefined;
+    return {
+      ...(configOptions ? { configOptions } : {}),
+      models: configOptions ? extractModelsFromConfigOptions(configOptions) : null,
+    };
   }
 
   async prompt(

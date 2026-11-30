@@ -4,7 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isHarnixError, type HarnessDebugEvent, type HarnessEvent } from '@harnix/core';
-import { AcpHarness, JsonRpcConn, probeAcpAgent } from './index.js';
+import {
+  AcpAgentPool,
+  AcpHarness,
+  JsonRpcConn,
+  extractModelsFromSessionPayload,
+  listAcpAgentModels,
+  probeAcpAgent,
+} from './index.js';
 
 const MOCK_ACP_SCRIPT = `
 import readline from 'node:readline';
@@ -462,5 +469,246 @@ rl.on('line', (line) => {
     const callPromise = smallConn.call('initialize', {});
     smallStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { pad: 'y'.repeat(200) } })}\n`);
     await expect(callPromise).rejects.toThrowError(/128 byte limit/);
+  });
+
+  it('extractModelsFromSessionPayload parses configOptions, grouped options, legacy models, and priority', () => {
+    const grouped = extractModelsFromSessionPayload({
+      configOptions: [
+        { id: 'mode', category: 'mode', currentValue: 'code', options: [{ value: 'code', name: 'Code' }] },
+        {
+          id: 'model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'sonnet',
+          options: [
+            {
+              name: 'Anthropic',
+              options: [
+                { value: 'sonnet', name: 'Claude Sonnet', description: 'Balanced' },
+                { value: 'opus', name: 'Claude Opus' },
+              ],
+            },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'legacy-m',
+        availableModels: [{ modelId: 'legacy-m', name: 'Legacy M' }],
+      },
+    });
+    expect(grouped).toEqual({
+      currentModelId: 'sonnet',
+      source: 'config_option',
+      configId: 'model',
+      availableModels: [
+        { id: 'sonnet', name: 'Claude Sonnet', description: 'Balanced', group: 'Anthropic' },
+        { id: 'opus', name: 'Claude Opus', group: 'Anthropic' },
+      ],
+    });
+
+    const flat = extractModelsFromSessionPayload({
+      configOptions: [
+        {
+          id: 'model_cfg',
+          category: 'model',
+          currentValue: 'm1',
+          options: [
+            { value: 'm1', name: 'Model 1' },
+            { value: 'm2', name: 'Model 2' },
+          ],
+        },
+      ],
+    });
+    expect(flat.configId).toBe('model_cfg');
+    expect(flat.availableModels.map((m) => m.id)).toEqual(['m1', 'm2']);
+
+    const legacy = extractModelsFromSessionPayload({
+      models: {
+        currentModelId: 'claude-sonnet-4',
+        availableModels: [
+          { modelId: 'claude-sonnet-4', name: 'Sonnet 4' },
+          { modelId: 'claude-opus-4', name: 'Opus 4', description: 'Flagship' },
+        ],
+      },
+    });
+    expect(legacy).toEqual({
+      currentModelId: 'claude-sonnet-4',
+      source: 'legacy_models',
+      availableModels: [
+        { id: 'claude-sonnet-4', name: 'Sonnet 4' },
+        { id: 'claude-opus-4', name: 'Opus 4', description: 'Flagship' },
+      ],
+    });
+  });
+
+  it('lists and switches models via legacy models and session/set_model', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-models-legacy-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'legacy-models-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let currentModel = 'sonnet';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'sess_legacy_1',
+        models: {
+          currentModelId: currentModel,
+          availableModels: [
+            { modelId: 'sonnet', name: 'Claude Sonnet' },
+            { modelId: 'opus', name: 'Claude Opus' }
+          ]
+        }
+      }
+    });
+  } else if (msg.method === 'session/set_model') {
+    currentModel = msg.params.modelId;
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'model=' + currentModel } }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const listed = await listAcpAgentModels({ command: process.execPath, args: [agentFile] });
+    expect(listed.ok).toBe(true);
+    expect(listed.models.currentModelId).toBe('sonnet');
+    expect(listed.models.availableModels.map((m) => m.id)).toEqual(['sonnet', 'opus']);
+
+    const realHarness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile] },
+    });
+    const res1 = await realHarness.run({
+      sessionId: 's1',
+      input: 'hi',
+      metadata: { acpModel: 'opus' },
+    });
+    expect(res1.text).toBe('model=opus');
+    expect(res1.metadata?.['acpModels']).toEqual({
+      currentModelId: 'opus',
+      source: 'legacy_models',
+      availableModels: [
+        { id: 'sonnet', name: 'Claude Sonnet' },
+        { id: 'opus', name: 'Claude Opus' },
+      ],
+    });
+
+    const switched = await realHarness.setSessionModel('s1', 'sonnet');
+    expect(switched?.currentModelId).toBe('sonnet');
+    const res2 = await realHarness.run({ sessionId: 's1', input: 'hi2' });
+    expect(res2.text).toBe('model=sonnet');
+    await realHarness.close();
+  });
+
+  it('lists and switches models via configOptions and session/set_config_option with pool caching', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-models-cfg-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'cfg-models-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let currentModel = 'gpt-5';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const makeCfg = () => ([{
+  id: 'model_select',
+  category: 'model',
+  type: 'select',
+  currentValue: currentModel,
+  options: [
+    { value: 'gpt-5', name: 'GPT-5' },
+    { value: 'o3', name: 'o3' }
+  ]
+}]);
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'sess_cfg_1', configOptions: makeCfg() }
+    });
+  } else if (msg.method === 'session/set_config_option') {
+    currentModel = msg.params.value;
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: makeCfg() } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cfg=' + currentModel } }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const pool = new AcpAgentPool();
+    const entry = {
+      id: 'codex',
+      name: 'Codex',
+      enabled: true,
+      command: process.execPath,
+      args: [agentFile],
+      envPassthrough: ['PATH'],
+      cwdPolicy: 'session' as const,
+      initTimeoutMs: 15000,
+      promptTimeoutMs: 120000,
+      idleTimeoutMs: 120000,
+      permission: {
+        mode: 'ask' as const,
+        allowRead: true,
+        allowSearch: true,
+        allowFetch: false,
+        allowWrite: false,
+        allowExecute: false,
+      },
+    };
+
+    const harness = pool.getOrCreate(entry);
+    const res = await harness.run({
+      sessionId: 'sess-pool-1',
+      input: 'hello',
+      metadata: { acpModel: 'o3' },
+    });
+    expect(res.text).toBe('cfg=o3');
+
+    const cached = await pool.listModels(entry);
+    expect(cached.ok).toBe(true);
+    expect(cached.models.source).toBe('config_option');
+    expect(cached.models.configId).toBe('model_select');
+    expect(cached.models.currentModelId).toBe('o3');
+    expect(cached.models.availableModels.map((m) => m.id)).toEqual(['gpt-5', 'o3']);
+
+    await pool.closeAll();
   });
 });

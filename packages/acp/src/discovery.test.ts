@@ -121,6 +121,51 @@ describe('@harnix/acp discovery & pool', () => {
     expect(goose?.installHint).toBeTruthy();
   });
 
+  it('discovers and installs deepseek-harness via @deepseek-ai/dsh and dsh --profile acp', async () => {
+    const discovered = await discoverLocalAgents({
+      homeDir: '/home/tester',
+      pathEnv: '/usr/local/bin',
+      lookPathFn: async () => null,
+      existsFn: async (target) => target === '/home/tester/.dsh',
+    });
+
+    const dsh = discovered.find((d) => d.id === 'deepseek-harness');
+    expect(dsh?.acpCommand).toBe('dsh');
+    expect(dsh?.acpArgs).toEqual(['--profile', 'acp']);
+    expect(dsh?.installHint).toBe('npm install -g @deepseek-ai/dsh');
+    expect(dsh?.configDirFound).toBe(true);
+    expect(dsh?.status).toBe('not_found');
+    expect(dsh?.suggestedEntry.enabled).toBe(true);
+    expect(dsh?.suggestedEntry.command).toBe('npx');
+    expect(dsh?.suggestedEntry.args).toEqual(['-y', '@deepseek-ai/dsh', '--profile', 'acp']);
+
+    let installed = false;
+    const calls: Array<{ file: string; args: readonly string[] }> = [];
+    const installRes = await installLocalAgentAdapter('deepseek-harness', {
+      homeDir: '/home/tester',
+      resolvePathFn: async () => '/usr/local/bin:/home/tester/.local/share/mise/shims',
+      lookPathFn: async (cmd) => {
+        if (cmd === 'dsh') return installed ? '/home/tester/.local/share/mise/shims/dsh' : null;
+        if (cmd === 'npm') return '/usr/local/bin/npm';
+        if (cmd === 'mise') return '/usr/local/bin/mise';
+        return null;
+      },
+      execFileFn: async (file, args) => {
+        calls.push({ file, args });
+        if (file === '/usr/local/bin/npm' && args[0] === 'install') {
+          installed = true;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    expect(installRes.ok).toBe(true);
+    expect(installRes.resolvedCommand).toBe('/home/tester/.local/share/mise/shims/dsh');
+    expect(calls).toEqual([
+      { file: '/usr/local/bin/npm', args: ['install', '-g', '@deepseek-ai/dsh'] },
+      { file: '/usr/local/bin/mise', args: ['reshim'] },
+    ]);
+  });
+
   it('installs ACP adapter via installLocalAgentAdapter (already installed, npm + mise reshim, prefix fallback, errors)', async () => {
     // 1. Already installed
     const already = await installLocalAgentAdapter('claude-code', {

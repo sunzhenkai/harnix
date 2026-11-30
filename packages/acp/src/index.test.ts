@@ -711,4 +711,97 @@ rl.on('line', (line) => {
 
     await pool.closeAll();
   });
+
+  it('lazily calls authenticate on -32000 auth error during session/new and listAcpAgentModels', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-auth-'));
+    const agentFile = path.join(tmpDir, 'mock-auth-acp.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let authenticated = false;
+let authCalls = 0;
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: 'cursor_login', name: 'Cursor Login' }]
+      }
+    });
+  } else if (msg.method === 'authenticate') {
+    authCalls += 1;
+    if (msg.params?.methodId === 'cursor_login') {
+      authenticated = true;
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown methodId' } });
+    }
+  } else if (msg.method === 'session/new') {
+    if (!authenticated) {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: 'Authentication required: Call authenticate before starting a session' }
+      });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'sess_auth_1',
+        models: {
+          currentModelId: 'claude-4-sonnet',
+          availableModels: [{ modelId: 'claude-4-sonnet', name: 'Claude 4 Sonnet' }]
+        }
+      }
+    });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'authCalls=' + authCalls } }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: {
+        command: process.execPath,
+        args: [agentFile],
+        envPassthrough: ['PATH'],
+        initTimeoutMs: 15_000,
+        promptTimeoutMs: 15_000,
+        idleTimeoutMs: 15_000,
+      },
+    });
+    const runRes = await harness.run({ sessionId: 'auth-s1', input: 'hello' });
+    expect(runRes.text).toBe('authCalls=1');
+    await harness.close();
+
+    const modelsRes = await listAcpAgentModels({
+      command: process.execPath,
+      args: [agentFile],
+      envPassthrough: ['PATH'],
+      initTimeoutMs: 15_000,
+    });
+    expect(modelsRes.ok).toBe(true);
+    expect(modelsRes.models.currentModelId).toBe('claude-4-sonnet');
+    expect(modelsRes.models.availableModels.map((m) => m.id)).toEqual(['claude-4-sonnet']);
+  });
 });

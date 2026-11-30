@@ -33,10 +33,17 @@ export interface AcpAgentSpawnConfig {
   };
 }
 
+export interface AcpAuthMethod {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+}
+
 export interface AcpInitializeResult {
   readonly protocolVersion: number;
   readonly agentCapabilities?: Record<string, unknown>;
   readonly agentInfo?: { readonly name: string; readonly version: string };
+  readonly authMethods?: readonly AcpAuthMethod[];
 }
 
 export interface AcpModelOption {
@@ -463,10 +470,16 @@ export async function listAcpAgentModels(
   });
 
   try {
-    await client.initialize(initSignal);
-    const info = await client.newSessionWithInfo(
-      config.cwd ?? process.cwd(),
-      config.mcpServers ?? [],
+    const initResult = await client.initialize(initSignal);
+    const info = await withAcpAuthFallback(
+      client,
+      initResult,
+      () =>
+        client.newSessionWithInfo(
+          config.cwd ?? process.cwd(),
+          config.mcpServers ?? [],
+          initSignal,
+        ),
       initSignal,
     );
     return {
@@ -485,6 +498,47 @@ export async function listAcpAgentModels(
   } finally {
     cleanup();
     await client.close().catch(() => {});
+  }
+}
+
+export function isAcpAuthRequiredError(error: unknown): boolean {
+  if (!(error instanceof HarnixError) || error.code !== 'ACP_PROTOCOL_ERROR') {
+    return false;
+  }
+  const rpcCode = (error.details as { rpcCode?: unknown } | undefined)?.rpcCode;
+  if (rpcCode === -32000) return true;
+  return /auth(?:entication)?\s*required|call authenticate/i.test(error.message);
+}
+
+export function firstAcpAuthMethodId(initResult: AcpInitializeResult): string | null {
+  if (!Array.isArray(initResult.authMethods)) return null;
+  for (const method of initResult.authMethods) {
+    if (method && typeof method.id === 'string' && method.id.trim()) {
+      return method.id.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs an ACP session operation and lazily falls back to `authenticate` once
+ * when the agent rejects the call with an authentication-required error.
+ */
+export async function withAcpAuthFallback<T>(
+  client: AcpClient,
+  initResult: AcpInitializeResult,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    const methodId = firstAcpAuthMethodId(initResult);
+    if (!methodId || !isAcpAuthRequiredError(error)) {
+      throw error;
+    }
+    await client.authenticate(methodId, signal);
+    return await fn();
   }
 }
 
@@ -563,6 +617,10 @@ export class AcpClient {
       );
     }
     return result;
+  }
+
+  async authenticate(methodId: string, signal?: AbortSignal): Promise<void> {
+    await this.conn.call('authenticate', { methodId }, signal);
   }
 
   async newSessionWithInfo(

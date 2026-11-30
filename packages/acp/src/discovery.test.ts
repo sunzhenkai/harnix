@@ -79,6 +79,9 @@ describe('@harnix/acp discovery & pool', () => {
     expect(resolved).toContain('/usr/bin');
     expect(resolved).toContain('/home/tester/.local/bin');
     expect(resolved).toContain('/home/tester/.asdf/shims');
+    expect(resolved).toContain('/home/tester/.kimi-code/bin');
+    expect(resolved).toContain('/home/tester/.qoder/entry');
+    expect(resolved).toContain('/home/tester/.qoder-cn/entry');
   });
 
   it('discovers local agents with ready, cli_only, and not_found statuses', async () => {
@@ -138,6 +141,89 @@ describe('@harnix/acp discovery & pool', () => {
     expect(dsh?.suggestedEntry.enabled).toBe(true);
     expect(dsh?.suggestedEntry.command).toBe('npx');
     expect(dsh?.suggestedEntry.args).toEqual(['-y', '@deepseek-ai/dsh', '--profile', 'acp']);
+  });
+
+  it('discovers and handles cursor-agent, kimi, qodercli, and qoderclicn presets', async () => {
+    const discovered = await discoverLocalAgents({
+      homeDir: '/home/tester',
+      pathEnv: '/home/tester/.local/bin:/home/tester/.kimi-code/bin:/home/tester/.qoder/entry',
+      lookPathFn: async (cmd) => {
+        if (cmd === 'cursor-agent') return '/home/tester/.local/bin/cursor-agent';
+        if (cmd === 'kimi') return '/home/tester/.kimi-code/bin/kimi';
+        return null;
+      },
+      existsFn: async (target) =>
+        target === '/home/tester/.cursor' ||
+        target === '/home/tester/.kimi-code' ||
+        target === '/home/tester/.qoder-cn',
+    });
+
+    const cursor = discovered.find((d) => d.id === 'cursor-agent');
+    expect(cursor?.status).toBe('ready');
+    expect(cursor?.acpCommand).toBe('cursor-agent');
+    expect(cursor?.acpArgs).toEqual(['acp']);
+    expect(cursor?.resolvedCommand).toBe('/home/tester/.local/bin/cursor-agent');
+    expect(cursor?.configDirFound).toBe(true);
+    expect(cursor?.canAutoInstall).toBe(false);
+    expect(cursor?.installHint).toBe('curl https://cursor.com/install -fsS | bash');
+    expect(cursor?.suggestedEntry.envPassthrough).toContain('CURSOR_API_KEY');
+    expect(cursor?.suggestedEntry.envPassthrough).toContain('CURSOR_AUTH_TOKEN');
+
+    const kimi = discovered.find((d) => d.id === 'kimi');
+    expect(kimi?.status).toBe('ready');
+    expect(kimi?.acpCommand).toBe('kimi');
+    expect(kimi?.acpArgs).toEqual(['acp']);
+    expect(kimi?.resolvedCommand).toBe('/home/tester/.kimi-code/bin/kimi');
+    expect(kimi?.configDirFound).toBe(true);
+    expect(kimi?.canAutoInstall).toBe(true);
+    expect(kimi?.installHint).toBe('npm install -g @moonshot-ai/kimi-code');
+    expect(kimi?.suggestedEntry.envPassthrough).toContain('KIMI_CODE_HOME');
+
+    const qoder = discovered.find((d) => d.id === 'qodercli');
+    expect(qoder?.status).toBe('not_found');
+    expect(qoder?.acpCommand).toBe('qodercli');
+    expect(qoder?.acpArgs).toEqual(['--acp']);
+    expect(qoder?.configDirFound).toBe(false);
+    expect(qoder?.canAutoInstall).toBe(true);
+    expect(qoder?.installHint).toBe('npm install -g @qoder-ai/qodercli');
+    expect(qoder?.suggestedEntry.envPassthrough).toContain('QODER_PERSONAL_ACCESS_TOKEN');
+
+    const qodercn = discovered.find((d) => d.id === 'qoderclicn');
+    expect(qodercn?.status).toBe('not_found');
+    expect(qodercn?.acpCommand).toBe('qoderclicn');
+    expect(qodercn?.acpArgs).toEqual(['--acp']);
+    expect(qodercn?.configDirFound).toBe(true);
+    expect(qodercn?.canAutoInstall).toBe(true);
+    expect(qodercn?.installHint).toBe('npm install -g @qodercn-ai/qoderclicn');
+    expect(qodercn?.suggestedEntry.envPassthrough).toContain('QODERCN_CLI_HOME');
+
+    const cursorInstall = await installLocalAgentAdapter('cursor-agent');
+    expect(cursorInstall.ok).toBe(false);
+    expect(cursorInstall.message).toContain('暂不支持自动安装');
+
+    let qoderInstalled = false;
+    const qoderCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const qoderRes = await installLocalAgentAdapter('qoderclicn', {
+      homeDir: '/home/tester',
+      resolvePathFn: async () => '/usr/local/bin:/home/tester/.qoder-cn/entry',
+      lookPathFn: async (cmd) => {
+        if (cmd === 'qoderclicn') return qoderInstalled ? '/home/tester/.qoder-cn/entry/qoderclicn' : null;
+        if (cmd === 'npm') return '/usr/local/bin/npm';
+        return null;
+      },
+      execFileFn: async (file, args) => {
+        qoderCalls.push({ file, args });
+        if (file === '/usr/local/bin/npm' && args[0] === 'install') {
+          qoderInstalled = true;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    expect(qoderRes.ok).toBe(true);
+    expect(qoderRes.resolvedCommand).toBe('/home/tester/.qoder-cn/entry/qoderclicn');
+    expect(qoderCalls).toEqual([
+      { file: '/usr/local/bin/npm', args: ['install', '-g', '@qodercn-ai/qoderclicn'] },
+    ]);
 
     let installed = false;
     const calls: Array<{ file: string; args: readonly string[] }> = [];

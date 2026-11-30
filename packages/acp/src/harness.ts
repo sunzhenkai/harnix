@@ -26,6 +26,7 @@ import {
   AcpClient,
   extractModelsFromConfigOptions,
   spawnAcpProcess,
+  withAcpAuthFallback,
   type AcpAgentSpawnConfig,
   type AcpEndpoint,
   type AcpSessionModelsState,
@@ -567,7 +568,12 @@ export class AcpHarness implements Harness {
 
       if (resumeAcpSessionId && supportsLoadSession) {
         try {
-          const loaded = await client.loadSessionWithInfo(resumeAcpSessionId, targetCwd, mcpServers, initSignal);
+          const loaded = await withAcpAuthFallback(
+            client,
+            initResult,
+            () => client.loadSessionWithInfo(resumeAcpSessionId, targetCwd, mcpServers, initSignal),
+            initSignal,
+          );
           return {
             client,
             remoteSessionId: resumeAcpSessionId,
@@ -579,7 +585,12 @@ export class AcpHarness implements Harness {
         }
       }
 
-      const initInfo = await client.newSessionWithInfo(targetCwd, mcpServers, initSignal);
+      const initInfo = await withAcpAuthFallback(
+        client,
+        initResult,
+        () => client.newSessionWithInfo(targetCwd, mcpServers, initSignal),
+        initSignal,
+      );
       return {
         client,
         remoteSessionId: initInfo.sessionId,

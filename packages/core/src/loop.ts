@@ -8,6 +8,7 @@ import {
 } from './helpers.js';
 import type {
   HarnessMessage,
+  HarnessReasoningEffort,
   HarnessRunOptions,
   HarnessRunRequest,
   HarnessRunResult,
@@ -24,6 +25,8 @@ export interface ToolLoopTurnContext {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly toolChoice?: HarnessToolChoice;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly onTextDelta: (text: string) => Promise<void>;
   readonly onThoughtDelta: (text: string) => Promise<void>;
 }
@@ -125,6 +128,8 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
         temperature: request.temperature,
         maxTokens: request.maxTokens,
         toolChoice: request.toolChoice,
+        reasoningEffort: request.reasoningEffort,
+        thinkingBudgetTokens: request.thinkingBudgetTokens,
         onTextDelta: async (delta) => {
           await emitter.emit({ type: 'text.delta', text: delta });
         },

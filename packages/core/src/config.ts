@@ -51,6 +51,8 @@ export interface PiHarnessSettings {
   readonly providerInstanceId?: string;
   readonly model?: string;
   readonly reasoning: boolean;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly contextWindow: number;
   readonly maxTokens: number;
   readonly maxTurns: number;
@@ -224,13 +226,16 @@ function normalizePermissionMode(value: unknown, fallback: HarnessPermissionMode
   return fallback;
 }
 
-function normalizeReasoningEffort(value: unknown): HarnessReasoningEffort | undefined {
+function normalizeReasoningEffort(
+  value: unknown,
+  fieldPath = 'native.reasoningEffort',
+): HarnessReasoningEffort | undefined {
   const raw = asOptionalNonEmptyString(value);
   if (raw === undefined) return undefined;
   if (raw === 'low' || raw === 'medium' || raw === 'high') {
     return raw;
   }
-  throw invalidConfig('native.reasoningEffort', 'must be low, medium, or high');
+  throw invalidConfig(fieldPath, 'must be low, medium, or high');
 }
 
 function normalizeHarnessKind(value: unknown, fallback: HarnessKind): HarnessKind {
@@ -390,6 +395,12 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
         ? { model: asOptionalNonEmptyString(rawPi['model']) }
         : {}),
       reasoning: asBoolean(rawPi['reasoning'], defaults.pi.reasoning),
+      ...(normalizeReasoningEffort(rawPi['reasoningEffort'], 'pi.reasoningEffort') !== undefined
+        ? { reasoningEffort: normalizeReasoningEffort(rawPi['reasoningEffort'], 'pi.reasoningEffort') }
+        : {}),
+      ...(asOptionalNumber(rawPi['thinkingBudgetTokens']) !== undefined
+        ? { thinkingBudgetTokens: asOptionalNumber(rawPi['thinkingBudgetTokens']) }
+        : {}),
       contextWindow: asNumber(rawPi['contextWindow'], defaults.pi.contextWindow),
       maxTokens: asNumber(rawPi['maxTokens'], defaults.pi.maxTokens),
       maxTurns: asNumber(rawPi['maxTurns'], defaults.pi.maxTurns),
@@ -503,6 +514,17 @@ export function validateHarnixSettings(settings: HarnixSettings): void {
   checkRange(settings.native.maxToolCallsPerTurn, 1, 32, 'native.maxToolCallsPerTurn');
   checkRange(settings.native.timeoutMs, 5_000, 3_600_000, 'native.timeoutMs');
 
+  if (
+    settings.pi.reasoningEffort !== undefined &&
+    settings.pi.reasoningEffort !== 'low' &&
+    settings.pi.reasoningEffort !== 'medium' &&
+    settings.pi.reasoningEffort !== 'high'
+  ) {
+    throw invalidConfig('pi.reasoningEffort', 'must be low, medium, or high');
+  }
+  if (settings.pi.thinkingBudgetTokens !== undefined) {
+    checkRange(settings.pi.thinkingBudgetTokens, 0, 200_000, 'pi.thinkingBudgetTokens');
+  }
   checkRange(settings.pi.contextWindow, 1_024, 2_000_000, 'pi.contextWindow');
   checkRange(settings.pi.maxTokens, 1, 200_000, 'pi.maxTokens');
   checkRange(settings.pi.maxTurns, 1, 64, 'pi.maxTurns');
@@ -611,6 +633,12 @@ const PERMISSION_MODE_OPTIONS: readonly HarnessConfigFieldOption[] = [
   { value: 'deny_all', label: '全部拒绝' },
 ];
 
+const REASONING_EFFORT_OPTIONS: readonly HarnessConfigFieldOption[] = [
+  { value: 'low', label: '低（low）' },
+  { value: 'medium', label: '中（medium）' },
+  { value: 'high', label: '高（high）' },
+];
+
 export const BUILT_IN_HARNESS_DESCRIPTORS: readonly HarnessDescriptor[] = [
   {
     id: 'native',
@@ -687,6 +715,13 @@ export const BUILT_IN_HARNESS_DESCRIPTORS: readonly HarnessDescriptor[] = [
         min: 1,
         max: 200_000,
       },
+      {
+        key: 'reasoningEffort',
+        label: '思考深度（可选）',
+        description: '控制支持思考的模型推理深度（low / medium / high）。',
+        type: 'select',
+        options: REASONING_EFFORT_OPTIONS,
+      },
     ],
   },
   {
@@ -710,6 +745,13 @@ export const BUILT_IN_HARNESS_DESCRIPTORS: readonly HarnessDescriptor[] = [
         description: '向 Pi 模型路由开启思维链/推理输出。',
         type: 'boolean',
         defaultValue: false,
+      },
+      {
+        key: 'reasoningEffort',
+        label: '思考深度（可选）',
+        description: '控制支持思考的模型推理深度（low / medium / high）。',
+        type: 'select',
+        options: REASONING_EFFORT_OPTIONS,
       },
       {
         key: 'contextWindow',

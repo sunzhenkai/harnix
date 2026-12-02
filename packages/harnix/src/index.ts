@@ -117,6 +117,8 @@ export function createHarness(options: CreateHarnessOptions): Harness {
         modelId: options.provider.model,
         headers: options.provider.headers,
         reasoning: cfg.reasoning,
+        reasoningEffort: cfg.reasoningEffort,
+        thinkingBudgetTokens: cfg.thinkingBudgetTokens,
         contextWindow: cfg.contextWindow,
         maxTokens: cfg.maxTokens,
       },

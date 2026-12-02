@@ -40,10 +40,16 @@ describe('harnix aggregate package', () => {
 
     const piHarness = createHarness({
       kind: 'pi',
-      settings,
+      settings: normalizeHarnixSettings({
+        defaultKind: 'pi',
+        pi: { reasoningEffort: 'low' },
+      }),
       provider: { kind: 'openai-compatible', baseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm' },
     });
     expect(piHarness.capabilities.id).toBe('pi');
+    expect(
+      (piHarness as unknown as { options: { route: { reasoningEffort?: string } } }).options.route.reasoningEffort,
+    ).toBe('low');
 
     const acpHarness = createHarness({ kind: 'acp', settings });
     expect(acpHarness.capabilities.id).toBe('acp');

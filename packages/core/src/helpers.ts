@@ -91,6 +91,23 @@ export const denyAllPermissions: PermissionHandler = () => ({
   reason: 'Denied by default permission policy',
 });
 
+export function isMiniMaxBaseUrl(baseUrl: string): boolean {
+  const lower = baseUrl.toLowerCase();
+  return lower.includes('minimaxi.com') || lower.includes('minimax.io');
+}
+
+export function isClaudeAdaptiveThinkingModel(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  return (
+    lower.includes('opus-4-6') ||
+    lower.includes('opus-4.6') ||
+    lower.includes('opus-4-7') ||
+    lower.includes('opus-4.7') ||
+    lower.includes('sonnet-4-6') ||
+    lower.includes('sonnet-4.6')
+  );
+}
+
 /**
  * Sequential event emitter that tags events with runId, sessionId, sequence, and ISO timestamp.
  */

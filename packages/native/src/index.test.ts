@@ -352,4 +352,79 @@ describe('@harnix/native', () => {
       code: 'CANCELLED',
     });
   });
+
+  it('sends output_config.effort for MiniMax Anthropic without thinking:disabled and retries 529/500', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let attempts = 0;
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      attempts += 1;
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      if (attempts === 1) {
+        return new Response('overloaded', { status: 529 });
+      }
+      if (attempts === 2) {
+        return new Response('internal error', { status: 500 });
+      }
+      const sse = [
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } })}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const minimaxHarness = new NativeHarness({
+      provider: {
+        kind: 'anthropic',
+        baseUrl: 'https://api.minimaxi.com/anthropic/v1',
+        apiKey: 'sk-mm',
+        model: 'MiniMax-M3.1-Flash',
+        fetchFn: mockFetch,
+        retryBaseDelayMs: 1,
+        sleepFn: async () => undefined,
+      },
+    });
+
+    const result = await minimaxHarness.run({
+      input: 'plan',
+      reasoningEffort: 'low',
+      temperature: 0.1,
+    });
+    expect(result.text).toBe('ok');
+    expect(attempts).toBe(3);
+    expect(bodies[0]?.['output_config']).toEqual({ effort: 'low' });
+    expect(bodies[0]?.['thinking']).toBeUndefined();
+    expect(bodies[0]?.['temperature']).toBe(0.1);
+  });
+
+  it('sends adaptive thinking and output_config.effort for Claude 4.6 models and omits temperature', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      const sse = [
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'claude-ok' } })}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const claudeHarness = new NativeHarness({
+      provider: {
+        kind: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant',
+        model: 'claude-opus-4-6',
+        fetchFn: mockFetch,
+      },
+    });
+    const result = await claudeHarness.run({
+      input: 'think',
+      reasoningEffort: 'medium',
+      temperature: 0.2,
+    });
+    expect(result.text).toBe('claude-ok');
+    expect(bodies[0]?.['thinking']).toEqual({ type: 'adaptive' });
+    expect(bodies[0]?.['output_config']).toEqual({ effort: 'medium' });
+    expect(bodies[0]?.['temperature']).toBeUndefined();
+  });
 });

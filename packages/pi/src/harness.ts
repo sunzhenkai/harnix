@@ -10,12 +10,15 @@ import {
 import {
   HarnixError,
   InMemoryHarnessSession,
+  isClaudeAdaptiveThinkingModel,
+  isMiniMaxBaseUrl,
   runToolLoop,
   streamFromRun,
   type Harness,
   type HarnessCapabilities,
   type HarnessEvent,
   type HarnessMessage,
+  type HarnessReasoningEffort,
   type HarnessRunOptions,
   type HarnessRunRequest,
   type HarnessRunResult,
@@ -36,6 +39,8 @@ export interface PiModelRoute {
   readonly apiKey: string;
   readonly headers?: Record<string, string>;
   readonly reasoning?: boolean;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly maxTokens?: number;
   readonly contextWindow?: number;
 }
@@ -47,6 +52,8 @@ export interface PiTurnInput {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly toolChoice?: HarnessToolChoice;
+  readonly reasoningEffort?: HarnessReasoningEffort;
+  readonly thinkingBudgetTokens?: number;
   readonly onTextDelta: (text: string) => Promise<void> | void;
   readonly onThoughtDelta: (text: string) => Promise<void> | void;
 }
@@ -184,6 +191,8 @@ export const defaultPiTurnInvoker: PiTurnInvoker = async ({
   temperature,
   maxTokens,
   toolChoice,
+  reasoningEffort,
+  thinkingBudgetTokens,
   onTextDelta,
   onThoughtDelta,
 }) => {
@@ -200,6 +209,37 @@ export const defaultPiTurnInvoker: PiTurnInvoker = async ({
         ? 'any'
         : toolChoice
       : undefined;
+  const effectiveEffort = reasoningEffort ?? route.reasoningEffort;
+  const effectiveBudget = thinkingBudgetTokens ?? route.thinkingBudgetTokens;
+
+  const onPayload =
+    effectiveEffort !== undefined || (effectiveBudget !== undefined && effectiveBudget > 0)
+      ? (payload: unknown): unknown => {
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+          const next = { ...(payload as Record<string, unknown>) };
+          if (route.adapterKind === 'anthropic') {
+            if (effectiveBudget !== undefined && effectiveBudget > 0) {
+              next['thinking'] = { type: 'enabled', budget_tokens: effectiveBudget };
+              delete next['temperature'];
+            } else if (effectiveEffort !== undefined) {
+              if (isMiniMaxBaseUrl(route.baseUrl)) {
+                next['output_config'] = { effort: effectiveEffort };
+                const thinking = next['thinking'] as { type?: string } | undefined;
+                if (thinking?.type === 'disabled') delete next['thinking'];
+              } else if (isClaudeAdaptiveThinkingModel(route.modelId)) {
+                next['thinking'] = next['thinking'] ?? { type: 'adaptive' };
+                next['output_config'] = { effort: effectiveEffort };
+                delete next['temperature'];
+              }
+            }
+          } else if (route.adapterKind === 'openai-compatible' && effectiveEffort !== undefined) {
+            if (next['reasoning_effort'] === undefined) {
+              next['reasoning_effort'] = effectiveEffort;
+            }
+          }
+          return next;
+        }
+      : undefined;
 
   const eventStream = piStream(model, context, {
     apiKey: route.apiKey,
@@ -207,6 +247,7 @@ export const defaultPiTurnInvoker: PiTurnInvoker = async ({
     ...(temperature !== undefined ? { temperature } : {}),
     ...(route.headers ? { headers: route.headers } : {}),
     ...(mappedToolChoice !== undefined ? { toolChoice: mappedToolChoice } : {}),
+    ...(onPayload ? { onPayload } : {}),
     signal,
   });
 
@@ -314,7 +355,16 @@ export class PiHarness implements Harness {
       defaultMaxToolCallsPerTurn: this.options.maxToolCallsPerTurn,
       request,
       options: runOptions,
-      invokeTurn: async ({ signal, temperature, maxTokens, toolChoice, onTextDelta, onThoughtDelta }) => {
+      invokeTurn: async ({
+        signal,
+        temperature,
+        maxTokens,
+        toolChoice,
+        reasoningEffort,
+        thinkingBudgetTokens,
+        onTextDelta,
+        onThoughtDelta,
+      }) => {
         const result = await this.invoker({
           route: this.options.route,
           context: {
@@ -326,6 +376,8 @@ export class PiHarness implements Harness {
           temperature,
           maxTokens,
           toolChoice,
+          reasoningEffort: reasoningEffort ?? this.options.route.reasoningEffort,
+          thinkingBudgetTokens: thinkingBudgetTokens ?? this.options.route.thinkingBudgetTokens,
           onTextDelta,
           onThoughtDelta,
         });

@@ -1,5 +1,7 @@
 import {
   HarnixError,
+  isClaudeAdaptiveThinkingModel,
+  isMiniMaxBaseUrl,
   throwIfAborted,
   type HarnessMessage,
   type HarnessReasoningEffort,
@@ -202,9 +204,49 @@ function toAnthropicMessages(messages: readonly HarnessMessage[]): {
   return { systemParts, messages: out };
 }
 
-const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+
+export interface AnthropicThinkingParams {
+  readonly thinking?: Record<string, unknown>;
+  readonly output_config?: { readonly effort: HarnessReasoningEffort };
+  readonly omitTemperature: boolean;
+}
+
+/**
+ * Resolves Anthropic-compatible thinking & effort parameters without sending
+ * `thinking: { type: "disabled" }` to MiniMax (which rejects it with HTTP 400).
+ */
+export function resolveAnthropicThinkingParams(
+  model: string,
+  baseUrl: string,
+  reasoningEffort?: HarnessReasoningEffort,
+  thinkingBudgetTokens?: number,
+): AnthropicThinkingParams {
+  if (thinkingBudgetTokens !== undefined && thinkingBudgetTokens > 0) {
+    return {
+      thinking: { type: 'enabled', budget_tokens: thinkingBudgetTokens },
+      omitTemperature: true,
+    };
+  }
+  if (reasoningEffort !== undefined) {
+    if (isMiniMaxBaseUrl(baseUrl)) {
+      return {
+        output_config: { effort: reasoningEffort },
+        omitTemperature: false,
+      };
+    }
+    if (isClaudeAdaptiveThinkingModel(model)) {
+      return {
+        thinking: { type: 'adaptive' },
+        output_config: { effort: reasoningEffort },
+        omitTemperature: true,
+      };
+    }
+  }
+  return { omitTemperature: false };
+}
 
 function parseRetryAfterMs(response: Response): number | undefined {
   const raw = response.headers.get('retry-after');
@@ -425,7 +467,14 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
   const system = [input.systemPrompt, ...converted.systemParts].filter(Boolean).join('\n\n');
   const temperature = input.temperature ?? input.config.temperature;
   const maxTokens = input.maxTokens ?? input.config.maxTokens ?? 4096;
+  const reasoningEffort = input.reasoningEffort ?? input.config.reasoningEffort;
   const thinkingBudgetTokens = input.thinkingBudgetTokens ?? input.config.thinkingBudgetTokens;
+  const thinkingParams = resolveAnthropicThinkingParams(
+    input.config.model,
+    input.config.baseUrl,
+    reasoningEffort,
+    thinkingBudgetTokens,
+  );
   const apiKey = input.config.apiKey.trim();
 
   const buildBody = (includeToolChoice: boolean): Record<string, unknown> => {
@@ -435,10 +484,9 @@ export async function invokeAnthropicTurn(input: NativeModelTurnInput): Promise<
       messages: converted.messages,
       stream: true,
       ...(system ? { system } : {}),
-      ...(temperature !== undefined ? { temperature } : {}),
-      ...(thinkingBudgetTokens !== undefined && thinkingBudgetTokens > 0
-        ? { thinking: { type: 'enabled', budget_tokens: thinkingBudgetTokens } }
-        : {}),
+      ...(temperature !== undefined && !thinkingParams.omitTemperature ? { temperature } : {}),
+      ...(thinkingParams.thinking ? { thinking: thinkingParams.thinking } : {}),
+      ...(thinkingParams.output_config ? { output_config: thinkingParams.output_config } : {}),
     };
 
     if (input.tools.length > 0) {

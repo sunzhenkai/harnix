@@ -71,7 +71,16 @@ export class NativeHarness implements Harness {
       defaultMaxToolCallsPerTurn: this.options.maxToolCallsPerTurn,
       request,
       options: runOptions,
-      invokeTurn: ({ signal, temperature, maxTokens, toolChoice, onTextDelta, onThoughtDelta }) =>
+      invokeTurn: ({
+        signal,
+        temperature,
+        maxTokens,
+        toolChoice,
+        reasoningEffort,
+        thinkingBudgetTokens,
+        onTextDelta,
+        onThoughtDelta,
+      }) =>
         this.invoker({
           config: this.options.provider,
           systemPrompt: request.systemPrompt,
@@ -81,8 +90,8 @@ export class NativeHarness implements Harness {
           temperature,
           maxTokens,
           toolChoice,
-          reasoningEffort: request.reasoningEffort,
-          thinkingBudgetTokens: request.thinkingBudgetTokens,
+          reasoningEffort: reasoningEffort ?? this.options.provider.reasoningEffort,
+          thinkingBudgetTokens: thinkingBudgetTokens ?? this.options.provider.thinkingBudgetTokens,
           onTextDelta,
           onThoughtDelta,
         }),

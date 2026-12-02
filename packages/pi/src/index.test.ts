@@ -274,4 +274,100 @@ describe('@harnix/pi', () => {
     expect(capturedHeader).toBe('forwarded');
     expect(capturedBody['tool_choice']).toBe('required');
   });
+
+  it('injects output_config.effort on MiniMax Anthropic and reasoning_effort on OpenAI via onPayload', async () => {
+    let anthropicBody: Record<string, unknown> = {};
+    const anthropicSrv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = http.createServer((_req, res) => {
+        const chunks: Buffer[] = [];
+        _req.on('data', (c: Buffer) => chunks.push(c));
+        _req.on('end', () => {
+          anthropicBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"MiniMax-M3.1-Flash","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+          );
+          res.write(
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          );
+          res.write(
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"mm-ok"}}\n\n',
+          );
+          res.write(
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+          );
+          res.write(
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+          );
+          res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected TCP');
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () => new Promise((done) => server.close(() => done())),
+        });
+      });
+    });
+    cleanups.push(anthropicSrv.close);
+
+    // MiniMax URL marker in path triggers isMiniMaxBaseUrl
+    const mmPi = new PiHarness({
+      route: {
+        adapterKind: 'anthropic',
+        baseUrl: `${anthropicSrv.url}/minimaxi.com/anthropic/v1`,
+        modelId: 'MiniMax-M3.1-Flash',
+        apiKey: 'sk-mm',
+      },
+    });
+    const mmRes = await mmPi.run({ input: 'hi', reasoningEffort: 'low' });
+    expect(mmRes.text).toBe('mm-ok');
+    expect(anthropicBody['output_config']).toEqual({ effort: 'low' });
+    expect(anthropicBody['thinking']).toBeUndefined();
+
+    let openAIBody: Record<string, unknown> = {};
+    const openAISrv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = http.createServer((_req, res) => {
+        const chunks: Buffer[] = [];
+        _req.on('data', (c: Buffer) => chunks.push(c));
+        _req.on('end', () => {
+          openAIBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'c2',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'o3-mini',
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'oa-ok' }, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.end('data: [DONE]\n\n');
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected TCP');
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () => new Promise((done) => server.close(() => done())),
+        });
+      });
+    });
+    cleanups.push(openAISrv.close);
+
+    const oaPi = new PiHarness({
+      route: {
+        adapterKind: 'openai-compatible',
+        baseUrl: `${openAISrv.url}/v1`,
+        modelId: 'o3-mini',
+        apiKey: 'sk-oa',
+      },
+    });
+    const oaRes = await oaPi.run({ input: 'hi', reasoningEffort: 'low' });
+    expect(oaRes.text).toBe('oa-ok');
+    expect(openAIBody['reasoning_effort']).toBe('low');
+  });
 });

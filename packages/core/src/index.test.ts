@@ -454,4 +454,17 @@ describe('@harnix/core', () => {
       ).toThrowError(/credential-like values/);
     }
   });
+
+  it('normalizes and validates pi.reasoningEffort and pi.thinkingBudgetTokens', () => {
+    const valid = normalizeHarnixSettings({
+      defaultKind: 'pi',
+      pi: { reasoningEffort: 'low', thinkingBudgetTokens: 2048 },
+    });
+    expect(valid.pi.reasoningEffort).toBe('low');
+    expect(valid.pi.thinkingBudgetTokens).toBe(2048);
+
+    expect(() =>
+      normalizeHarnixSettings({ pi: { reasoningEffort: 'ultra' } }),
+    ).toThrowError(/pi\.reasoningEffort/);
+  });
 });

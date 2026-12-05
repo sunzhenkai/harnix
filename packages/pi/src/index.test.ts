@@ -494,4 +494,153 @@ describe('@harnix/pi', () => {
       ),
     ).toBe(true);
   });
+
+  it('aborts immediately during tool execution without starting a second LLM turn', async () => {
+    let turns = 0;
+    const ac = new AbortController();
+
+    const harness = new PiHarness({
+      route: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiFormat: 'openai-completions',
+      },
+      invoker: async () => {
+        turns += 1;
+        return {
+          text: '',
+          thinking: '',
+          toolCalls: [
+            { id: 'tc_slow_1', name: 'slow_tool', arguments: {} },
+            { id: 'tc_slow_2', name: 'slow_tool', arguments: {} },
+          ],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          truncated: false,
+        };
+      },
+    });
+
+    let toolCallsExecuted = 0;
+    const startedAt = Date.now();
+    await expect(
+      harness.run(
+        {
+          input: 'run slow tool',
+          tools: [
+            {
+              name: 'slow_tool',
+              description: 'slow tool that ignores signal',
+              parameters: { type: 'object' },
+              execute: async () => {
+                toolCallsExecuted += 1;
+                setTimeout(() => ac.abort(new Error('user stopped')), 20);
+                // 模拟不监听 signal 的慢工具（挂起 5s）
+                await new Promise((resolve) => setTimeout(resolve, 5_000));
+                return { content: 'late-result' };
+              },
+            },
+          ],
+        },
+        { signal: ac.signal },
+      ),
+    ).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(turns).toBe(1);
+    expect(toolCallsExecuted).toBe(1);
+  });
+
+  it('aborts immediately while waiting for HITL permission without running tool or next turn', async () => {
+    let turns = 0;
+    let executed = 0;
+    const ac = new AbortController();
+
+    const harness = new PiHarness({
+      route: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiFormat: 'openai-completions',
+      },
+      invoker: async () => {
+        turns += 1;
+        return {
+          text: '',
+          thinking: '',
+          toolCalls: [{ id: 'tc_perm', name: 'write_file', arguments: {} }],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          truncated: false,
+        };
+      },
+    });
+
+    const startedAt = Date.now();
+    await expect(
+      harness.run(
+        {
+          input: 'write something',
+          tools: [
+            {
+              name: 'write_file',
+              description: 'write file',
+              parameters: { type: 'object' },
+              execute: () => {
+                executed += 1;
+                return { content: 'written' };
+              },
+            },
+          ],
+        },
+        {
+          signal: ac.signal,
+          onPermission: (_req, signal) =>
+            new Promise((resolve) => {
+              setTimeout(() => ac.abort(new Error('user stopped')), 20);
+              signal.addEventListener('abort', () => resolve({ outcome: 'cancel', reason: 'cancelled' }), {
+                once: true,
+              });
+            }),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(turns).toBe(1);
+    expect(executed).toBe(0);
+  });
+
+  it('aborts immediately during stalled LLM stream', async () => {
+    const ac = new AbortController();
+    const harness = new PiHarness({
+      route: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiFormat: 'openai-completions',
+      },
+      invoker: async ({ onTextDelta }) => {
+        await onTextDelta('partial ');
+        setTimeout(() => ac.abort(new Error('user stopped')), 20);
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        return {
+          text: 'late',
+          thinking: '',
+          toolCalls: [],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          truncated: false,
+        };
+      },
+    });
+
+    const startedAt = Date.now();
+    await expect(harness.run({ input: 'stream test' }, { signal: ac.signal })).rejects.toMatchObject({
+      code: 'CANCELLED',
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
 });

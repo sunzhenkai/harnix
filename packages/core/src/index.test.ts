@@ -467,4 +467,50 @@ describe('@harnix/core', () => {
       normalizeHarnixSettings({ pi: { reasoningEffort: 'ultra' } }),
     ).toThrowError(/pi\.reasoningEffort/);
   });
+
+  it('aborts runToolLoop immediately during stalled tool execution or permission wait', async () => {
+    const ac = new AbortController();
+    let turns = 0;
+    let toolRuns = 0;
+    const startedAt = Date.now();
+    await expect(
+      runToolLoop({
+        harnessId: 'native',
+        request: {
+          input: 'run slow',
+          tools: [
+            {
+              name: 'slow',
+              description: 'slow tool',
+              parameters: { type: 'object' },
+              execute: async () => {
+                toolRuns += 1;
+                setTimeout(() => ac.abort(new Error('stopped')), 20);
+                await new Promise((r) => setTimeout(r, 5_000));
+                return { content: 'late' };
+              },
+            },
+          ],
+        },
+        options: { signal: ac.signal },
+        invokeTurn: async () => {
+          turns += 1;
+          return {
+            text: '',
+            thinking: '',
+            toolCalls: [
+              { id: 'c1', name: 'slow', arguments: {} },
+              { id: 'c2', name: 'slow', arguments: {} },
+            ],
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            truncated: false,
+          };
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(turns).toBe(1);
+    expect(toolRuns).toBe(1);
+  });
 });

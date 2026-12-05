@@ -347,6 +347,38 @@ function toHarnessMessages(messages: readonly AgentMessage[]): HarnessMessage[] 
   return out;
 }
 
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  createAbortError: () => Error,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      cleanup();
+      promise.catch(() => {});
+      reject(createAbortError());
+    };
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export const defaultPiTurnInvoker: PiTurnInvoker = async ({
   route,
   context,
@@ -549,8 +581,17 @@ export class PiHarness implements Harness {
     const emitter = new HarnessEventEmitter(runId, request.sessionId, runOptions.onEvent);
     const { signal: externalSignal, cleanup } = combineSignals(runOptions.signal, request.limits?.timeoutMs);
     const loopAbort = new AbortController();
-    const onExternalAbort = (): void => loopAbort.abort(externalSignal.reason);
+    let terminalError: HarnixError | undefined;
+    const markAborted = (): HarnixError => {
+      terminalError = terminalError ?? new HarnixError('CANCELLED', 'Pi execution aborted');
+      return terminalError;
+    };
+    const onExternalAbort = (): void => {
+      markAborted();
+      loopAbort.abort(externalSignal.reason);
+    };
     if (externalSignal.aborted) {
+      markAborted();
       loopAbort.abort(externalSignal.reason);
     } else {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
@@ -570,17 +611,28 @@ export class PiHarness implements Harness {
       description: tool.description,
       parameters: tool.parameters as AgentTool['parameters'],
       execute: async (_toolCallId, params, toolSignal, onUpdate) => {
-        const executed = await tool.execute((params ?? {}) as Record<string, unknown>, {
-          runId,
-          sessionId: request.sessionId,
-          signal: toolSignal ?? loopSignal,
-          emitUpdate: async (message, data) => {
-            onUpdate?.({
-              content: [{ type: 'text', text: message }],
-              details: { title: message, output: data },
-            });
-          },
-        });
+        const effectiveSignal = toolSignal ?? loopSignal;
+        const executed = await raceWithAbort(
+          Promise.resolve(
+            tool.execute((params ?? {}) as Record<string, unknown>, {
+              runId,
+              sessionId: request.sessionId,
+              signal: effectiveSignal,
+              emitUpdate: async (message, data) => {
+                if (effectiveSignal.aborted) return;
+                onUpdate?.({
+                  content: [{ type: 'text', text: message }],
+                  details: { title: message, output: data },
+                });
+              },
+            }),
+          ),
+          effectiveSignal,
+          markAborted,
+        );
+        if (effectiveSignal.aborted) {
+          throw markAborted();
+        }
         if (executed.isError) {
           throw new Error(executed.content);
         }
@@ -641,7 +693,6 @@ export class PiHarness implements Harness {
     let finalText = '';
     let finalThinking = '';
     let stopReason: HarnessStopReason = 'completed';
-    let terminalError: HarnixError | undefined;
 
     const agentContext: AgentContext = {
       systemPrompt: request.systemPrompt ?? '',
@@ -650,166 +701,203 @@ export class PiHarness implements Harness {
     };
 
     try {
+      if (loopSignal.aborted) {
+        throw markAborted();
+      }
       await emitter.emit({ type: 'run.started', harnessId: this.capabilities.id });
 
-      const newMessages = await runAgentLoop(
-        promptMessages,
-        agentContext,
-        {
-          model: initialModel,
-          apiKey: this.options.route.apiKey,
-          convertToLlm: (msgs) =>
-            msgs.filter(
-              (m): m is PiMessage =>
-                m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
-            ),
-          toolExecution: request.parallelToolCalls ? 'parallel' : 'sequential',
-          beforeToolCall: async ({ toolCall }, toolSignal) => {
-            if ((toolSignal ?? loopSignal).aborted) {
-              return { block: true, reason: 'Execution aborted' };
-            }
-            if (
-              maxToolCallsPerTurn !== undefined &&
-              maxToolCallsPerTurn > 0 &&
-              turnToolCalls >= maxToolCallsPerTurn
-            ) {
-              return {
-                block: true,
-                reason: `Exceeded maxToolCallsPerTurn limit (${maxToolCallsPerTurn})`,
-              };
-            }
-            if (totalToolCalls >= maxToolCalls) {
-              terminalError = new HarnixError(
-                'BUDGET_EXHAUSTED',
-                `Exceeded maxToolCalls limit (${maxToolCalls})`,
-              );
-              loopAbort.abort(terminalError);
-              return { block: true, reason: terminalError.message };
-            }
-
-            totalToolCalls += 1;
-            turnToolCalls += 1;
-
-            const permRequest: PermissionRequest = {
-              requestId: `${runId}_perm_${totalToolCalls}`,
-              toolName: toolCall.name,
-              title: `Execute tool ${toolCall.name}`,
-              input: toolCall.arguments,
-            };
-            await emitter.emit({ type: 'permission.requested', request: permRequest });
-            const decision = await onPermission(permRequest, toolSignal ?? loopSignal);
-            await emitter.emit({
-              type: 'permission.resolved',
-              requestId: permRequest.requestId,
-              decision,
-            });
-            if (decision.outcome !== 'allow') {
-              return {
-                block: true,
-                reason: decision.reason || `Tool '${toolCall.name}' execution ${decision.outcome}`,
-              };
-            }
-
-            await emitter.emit({
-              type: 'tool.started',
-              toolCallId: toolCall.id,
-              toolName: toolCall.name,
-              input: toolCall.arguments,
-            });
-            return undefined;
-          },
-          shouldStopAfterTurn: ({ message, toolResults }) => {
-            if (terminalError) return true;
-            if (request.limits?.maxTokens !== undefined && totalTokens >= request.limits.maxTokens) {
-              stopReason = 'max_tokens';
-              return true;
-            }
-            if (toolResults.length === 0) {
-              stopReason = message.stopReason === 'length' ? 'max_tokens' : 'completed';
-              return true;
-            }
-            if (turns >= maxTurns) {
-              stopReason = 'max_turns';
-              return true;
-            }
-            return false;
-          },
-        },
-        async (event: AgentEvent) => {
-          switch (event.type) {
-            case 'turn_start':
-              turnToolCalls = 0;
-              break;
-            case 'message_update':
-              if (event.assistantMessageEvent.type === 'text_delta') {
-                await emitter.emit({ type: 'text.delta', text: event.assistantMessageEvent.delta });
-              } else if (event.assistantMessageEvent.type === 'thinking_delta') {
-                await emitter.emit({
-                  type: 'thought.delta',
-                  text: event.assistantMessageEvent.delta,
-                });
+      const newMessages = await raceWithAbort(
+        runAgentLoop(
+          promptMessages,
+          agentContext,
+          {
+            model: initialModel,
+            apiKey: this.options.route.apiKey,
+            convertToLlm: (msgs) =>
+              msgs.filter(
+                (m): m is PiMessage =>
+                  m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
+              ),
+            toolExecution: request.parallelToolCalls ? 'parallel' : 'sequential',
+            beforeToolCall: async ({ toolCall }, toolSignal) => {
+              const effectiveSignal = toolSignal ?? loopSignal;
+              if (effectiveSignal.aborted) {
+                markAborted();
+                return { block: true, reason: 'Execution aborted' };
               }
-              break;
-            case 'tool_execution_update': {
-              const details = event.partialResult?.details as
-                | { title?: string; output?: unknown }
-                | undefined;
-              const fallbackText = extractTextFromToolContent(event.partialResult?.content);
-              await emitter.emit({
-                type: 'tool.updated',
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                ...(details?.title || fallbackText ? { title: details?.title || fallbackText } : {}),
-                ...(details?.output !== undefined ? { output: details.output } : {}),
-              });
-              break;
-            }
-            case 'tool_execution_end':
-              await emitter.emit({
-                type: 'tool.completed',
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                content: extractTextFromToolContent(event.result?.content),
-                isError: event.isError,
-              });
-              break;
-            case 'turn_end': {
-              const msg = event.message;
-              if (msg.role !== 'assistant') break;
-              turns += 1;
-              if (msg.stopReason === 'error') {
+              if (
+                maxToolCallsPerTurn !== undefined &&
+                maxToolCallsPerTurn > 0 &&
+                turnToolCalls >= maxToolCallsPerTurn
+              ) {
+                return {
+                  block: true,
+                  reason: `Exceeded maxToolCallsPerTurn limit (${maxToolCallsPerTurn})`,
+                };
+              }
+              if (totalToolCalls >= maxToolCalls) {
                 terminalError = new HarnixError(
-                  'PROVIDER_ERROR',
-                  msg.errorMessage ?? 'Pi provider call failed',
+                  'BUDGET_EXHAUSTED',
+                  `Exceeded maxToolCalls limit (${maxToolCalls})`,
                 );
-                break;
+                loopAbort.abort(terminalError);
+                return { block: true, reason: terminalError.message };
               }
-              if (msg.stopReason === 'aborted') {
-                terminalError =
-                  terminalError ?? new HarnixError('CANCELLED', 'Pi execution aborted');
-                break;
+
+              totalToolCalls += 1;
+              turnToolCalls += 1;
+
+              const permRequest: PermissionRequest = {
+                requestId: `${runId}_perm_${totalToolCalls}`,
+                toolName: toolCall.name,
+                title: `Execute tool ${toolCall.name}`,
+                input: toolCall.arguments,
+              };
+              await emitter.emit({ type: 'permission.requested', request: permRequest });
+              const decision = await raceWithAbort(
+                Promise.resolve(onPermission(permRequest, effectiveSignal)),
+                effectiveSignal,
+                markAborted,
+              );
+              if (effectiveSignal.aborted) {
+                markAborted();
+                return { block: true, reason: decision.reason || 'Execution aborted' };
               }
-              inputTokens += msg.usage?.input ?? 0;
-              outputTokens += msg.usage?.output ?? 0;
-              totalTokens +=
-                msg.usage?.totalTokens ?? (msg.usage?.input ?? 0) + (msg.usage?.output ?? 0);
-              finalText = extractTextFromAssistant(msg);
-              const turnThinking = extractThinkingFromAssistant(msg);
-              if (turnThinking) finalThinking += turnThinking;
               await emitter.emit({
-                type: 'usage.updated',
-                usage: { turns, toolCalls: totalToolCalls, inputTokens, outputTokens, totalTokens },
+                type: 'permission.resolved',
+                requestId: permRequest.requestId,
+                decision,
               });
-              break;
+              if (decision.outcome !== 'allow') {
+                if (decision.outcome === 'cancel') {
+                  markAborted();
+                  loopAbort.abort(terminalError);
+                }
+                return {
+                  block: true,
+                  reason: decision.reason || `Tool '${toolCall.name}' execution ${decision.outcome}`,
+                };
+              }
+
+              await emitter.emit({
+                type: 'tool.started',
+                toolCallId: toolCall.id,
+                toolName: toolCall.name,
+                input: toolCall.arguments,
+              });
+              return undefined;
+            },
+            afterToolCall: async (_ctx, toolSignal) => {
+              if ((toolSignal ?? loopSignal).aborted || terminalError) {
+                if ((toolSignal ?? loopSignal).aborted) {
+                  markAborted();
+                }
+                return { terminate: true };
+              }
+              return undefined;
+            },
+            shouldStopAfterTurn: ({ message, toolResults }) => {
+              if (loopSignal.aborted) {
+                markAborted();
+                return true;
+              }
+              if (terminalError) return true;
+              if (request.limits?.maxTokens !== undefined && totalTokens >= request.limits.maxTokens) {
+                stopReason = 'max_tokens';
+                return true;
+              }
+              if (toolResults.length === 0) {
+                stopReason = message.stopReason === 'length' ? 'max_tokens' : 'completed';
+                return true;
+              }
+              if (turns >= maxTurns) {
+                stopReason = 'max_turns';
+                return true;
+              }
+              return false;
+            },
+          },
+          async (event: AgentEvent) => {
+            if (loopSignal.aborted) return;
+            switch (event.type) {
+              case 'turn_start':
+                turnToolCalls = 0;
+                break;
+              case 'message_update':
+                if (event.assistantMessageEvent.type === 'text_delta') {
+                  await emitter.emit({ type: 'text.delta', text: event.assistantMessageEvent.delta });
+                } else if (event.assistantMessageEvent.type === 'thinking_delta') {
+                  await emitter.emit({
+                    type: 'thought.delta',
+                    text: event.assistantMessageEvent.delta,
+                  });
+                }
+                break;
+              case 'tool_execution_update': {
+                const details = event.partialResult?.details as
+                  | { title?: string; output?: unknown }
+                  | undefined;
+                const fallbackText = extractTextFromToolContent(event.partialResult?.content);
+                await emitter.emit({
+                  type: 'tool.updated',
+                  toolCallId: event.toolCallId,
+                  toolName: event.toolName,
+                  ...(details?.title || fallbackText ? { title: details?.title || fallbackText } : {}),
+                  ...(details?.output !== undefined ? { output: details.output } : {}),
+                });
+                break;
+              }
+              case 'tool_execution_end':
+                await emitter.emit({
+                  type: 'tool.completed',
+                  toolCallId: event.toolCallId,
+                  toolName: event.toolName,
+                  content: extractTextFromToolContent(event.result?.content),
+                  isError: event.isError,
+                });
+                break;
+              case 'turn_end': {
+                const msg = event.message;
+                if (msg.role !== 'assistant') break;
+                turns += 1;
+                if (msg.stopReason === 'error') {
+                  terminalError = new HarnixError(
+                    'PROVIDER_ERROR',
+                    msg.errorMessage ?? 'Pi provider call failed',
+                  );
+                  break;
+                }
+                if (msg.stopReason === 'aborted') {
+                  markAborted();
+                  break;
+                }
+                inputTokens += msg.usage?.input ?? 0;
+                outputTokens += msg.usage?.output ?? 0;
+                totalTokens +=
+                  msg.usage?.totalTokens ?? (msg.usage?.input ?? 0) + (msg.usage?.output ?? 0);
+                finalText = extractTextFromAssistant(msg);
+                const turnThinking = extractThinkingFromAssistant(msg);
+                if (turnThinking) finalThinking += turnThinking;
+                await emitter.emit({
+                  type: 'usage.updated',
+                  usage: { turns, toolCalls: totalToolCalls, inputTokens, outputTokens, totalTokens },
+                });
+                break;
+              }
+              default:
+                break;
             }
-            default:
-              break;
-          }
-        },
+          },
+          loopSignal,
+          streamFn,
+        ),
         loopSignal,
-        streamFn,
+        markAborted,
       );
 
+      if (loopSignal.aborted) {
+        throw markAborted();
+      }
       if (terminalError) {
         throw terminalError;
       }

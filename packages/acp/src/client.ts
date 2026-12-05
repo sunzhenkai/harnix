@@ -836,7 +836,7 @@ export class AcpClient {
     const obj = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
     const sessionId = typeof obj['sessionId'] === 'string' ? obj['sessionId'] : '';
     const active = this.active.get(sessionId);
-    if (!active) return;
+    if (!active || active.cancelled) return;
 
     active.onActivity();
     const decoded = decodeSessionUpdate(params);

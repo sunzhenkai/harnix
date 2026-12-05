@@ -57,6 +57,34 @@ export interface ToolLoopConfig {
 const DEFAULT_MAX_TURNS = 16;
 const DEFAULT_MAX_TOOL_CALLS = 64;
 
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new HarnixError('CANCELLED', 'Execution cancelled'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      cleanup();
+      promise.catch(() => {});
+      reject(new HarnixError('CANCELLED', 'Execution cancelled'));
+    };
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Shared multi-turn tool-use execution loop with permission checks, budget enforcement,
  * cancellation, and standardized HarnessEvent emission.
@@ -122,21 +150,27 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
         },
       });
 
-      const turnResult = await config.invokeTurn({
-        turn: turns,
+      const turnResult = await raceWithAbort(
+        config.invokeTurn({
+          turn: turns,
+          signal,
+          temperature: request.temperature,
+          maxTokens: request.maxTokens,
+          toolChoice: request.toolChoice,
+          reasoningEffort: request.reasoningEffort,
+          thinkingBudgetTokens: request.thinkingBudgetTokens,
+          onTextDelta: async (delta) => {
+            if (signal.aborted) return;
+            await emitter.emit({ type: 'text.delta', text: delta });
+          },
+          onThoughtDelta: async (delta) => {
+            if (signal.aborted) return;
+            await emitter.emit({ type: 'thought.delta', text: delta });
+          },
+        }),
         signal,
-        temperature: request.temperature,
-        maxTokens: request.maxTokens,
-        toolChoice: request.toolChoice,
-        reasoningEffort: request.reasoningEffort,
-        thinkingBudgetTokens: request.thinkingBudgetTokens,
-        onTextDelta: async (delta) => {
-          await emitter.emit({ type: 'text.delta', text: delta });
-        },
-        onThoughtDelta: async (delta) => {
-          await emitter.emit({ type: 'thought.delta', text: delta });
-        },
-      });
+      );
+      throwIfAborted(signal);
 
       onDebug?.({
         step: stepName,
@@ -212,23 +246,31 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
           isError = true;
         } else {
           try {
-            const executed = await tool.execute(call.arguments, {
-              runId,
-              sessionId: request.sessionId,
+            const executed = await raceWithAbort(
+              Promise.resolve(
+                tool.execute(call.arguments, {
+                  runId,
+                  sessionId: request.sessionId,
+                  signal,
+                  emitUpdate: async (message, data) => {
+                    if (signal.aborted) return;
+                    await emitter.emit({
+                      type: 'tool.updated',
+                      toolCallId: call.id,
+                      toolName: call.name,
+                      title: message,
+                      ...(data !== undefined ? { output: data } : {}),
+                    });
+                  },
+                }),
+              ),
               signal,
-              emitUpdate: async (message, data) => {
-                await emitter.emit({
-                  type: 'tool.updated',
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  title: message,
-                  ...(data !== undefined ? { output: data } : {}),
-                });
-              },
-            });
+            );
+            throwIfAborted(signal);
             content = executed.content;
             isError = executed.isError ?? false;
           } catch (toolErr) {
+            throwIfAborted(signal);
             content = toolErr instanceof Error ? toolErr.message : String(toolErr);
             isError = true;
           }
@@ -250,12 +292,16 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
           input: call.arguments,
         };
         await emitter.emit({ type: 'permission.requested', request: permRequest });
-        const decision = await onPermission(permRequest, signal);
+        const decision = await raceWithAbort(Promise.resolve(onPermission(permRequest, signal)), signal);
+        throwIfAborted(signal);
         await emitter.emit({
           type: 'permission.resolved',
           requestId: permRequest.requestId,
           decision,
         });
+        if (decision.outcome === 'cancel') {
+          throw new HarnixError('CANCELLED', decision.reason || 'Tool execution cancelled');
+        }
         if (decision.outcome !== 'allow') {
           return decision.reason || `Tool '${call.name}' execution ${decision.outcome}`;
         }

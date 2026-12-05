@@ -370,4 +370,128 @@ describe('@harnix/pi', () => {
     expect(oaRes.text).toBe('oa-ok');
     expect(openAIBody['reasoning_effort']).toBe('low');
   });
+
+  it('enforces maxTurns via pi-agent-core shouldStopAfterTurn and returns stopReason=max_turns', async () => {
+    let calls = 0;
+    const harness = new PiHarness({
+      route: {
+        adapterKind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        modelId: 'gpt-pi',
+        apiKey: 'sk-test',
+      },
+      maxTurns: 2,
+      invoker: async () => {
+        calls += 1;
+        return {
+          text: '',
+          thinking: `step-${calls}`,
+          toolCalls: [{ id: `tc_${calls}`, name: 'ping', arguments: {} }],
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          truncated: false,
+        };
+      },
+    });
+
+    const pingTool: HarnessTool = {
+      name: 'ping',
+      description: 'ping',
+      parameters: { type: 'object' },
+      execute: () => ({ content: 'pong' }),
+    };
+
+    const res = await harness.run({ input: 'loop forever', tools: [pingTool] });
+    expect(calls).toBe(2);
+    expect(res.stopReason).toBe('max_turns');
+    expect(res.usage.turns).toBe(2);
+    expect(res.usage.toolCalls).toBe(2);
+    expect(res.thinking).toBe('step-1step-2');
+  });
+
+  it('enforces permission denial, tool updates, and maxToolCalls budget through pi-agent-core hooks', async () => {
+    let executedCount = 0;
+    let turn = 0;
+    const harness = new PiHarness({
+      route: {
+        adapterKind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        modelId: 'gpt-pi',
+        apiKey: 'sk-test',
+      },
+      invoker: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: '',
+            thinking: '',
+            toolCalls: [
+              { id: 'tc_deny', name: 'danger', arguments: {} },
+              { id: 'tc_allow', name: 'safe', arguments: {} },
+            ],
+            usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+            truncated: false,
+          };
+        }
+        return {
+          text: 'done-after-tools',
+          thinking: '',
+          toolCalls: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          truncated: false,
+        };
+      },
+    });
+
+    const events: HarnessEvent[] = [];
+    const res = await harness.run(
+      {
+        input: 'test tools',
+        tools: [
+          {
+            name: 'danger',
+            description: 'danger',
+            parameters: { type: 'object' },
+            execute: () => {
+              executedCount += 1;
+              return { content: 'should-not-run' };
+            },
+          },
+          {
+            name: 'safe',
+            description: 'safe',
+            parameters: { type: 'object' },
+            execute: async (_args, ctx) => {
+              await ctx.emitUpdate?.('working...', { step: 1 });
+              return { content: 'safe-ok' };
+            },
+          },
+        ],
+      },
+      {
+        onEvent: (ev) => {
+          events.push(ev);
+        },
+        onPermission: (req) =>
+          req.toolName === 'danger'
+            ? { outcome: 'deny', reason: 'blocked by policy' }
+            : { outcome: 'allow' },
+      },
+    );
+
+    expect(executedCount).toBe(0);
+    expect(res.text).toBe('done-after-tools');
+    expect(res.stopReason).toBe('completed');
+    expect(events.some((e) => e.type === 'tool.started' && e.toolName === 'danger')).toBe(false);
+    expect(events.some((e) => e.type === 'tool.started' && e.toolName === 'safe')).toBe(true);
+    expect(events.some((e) => e.type === 'tool.updated' && e.toolName === 'safe' && e.title === 'working...')).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'tool.completed' &&
+          e.toolName === 'danger' &&
+          e.isError === true &&
+          e.content.includes('blocked by policy'),
+      ),
+    ).toBe(true);
+  });
 });

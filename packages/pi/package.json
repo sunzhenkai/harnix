@@ -2,7 +2,9 @@
   "name": "@harnix/pi",
   "version": "0.1.0",
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "description": "Pi AI Harness adapter implementing the unified @harnix/core Harness interface.",
   "exports": {
     ".": {
@@ -12,6 +14,7 @@
   },
   "dependencies": {
     "@harnix/core": "workspace:*",
+    "@mariozechner/pi-agent-core": "^0.73.1",
     "@mariozechner/pi-ai": "^0.73.1"
   },
   "scripts": {

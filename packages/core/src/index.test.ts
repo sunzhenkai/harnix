@@ -513,4 +513,53 @@ describe('@harnix/core', () => {
     expect(turns).toBe(1);
     expect(toolRuns).toBe(1);
   });
+
+  it('allows empty input when attachments are present and still rejects empty input without attachments', async () => {
+    const att = [{ kind: 'image' as const, mimeType: 'image/png', dataBase64: 'iVBOR', name: 'shot.png' }];
+    const result = await runToolLoop({
+      harnessId: 'native',
+      request: { input: '   ', attachments: att },
+      invokeTurn: async () => ({
+        text: 'image described',
+        thinking: '',
+        toolCalls: [],
+        usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+        truncated: false,
+      }),
+    });
+    expect(result.text).toBe('image described');
+    expect(result.messages[0]).toEqual({
+      role: 'user',
+      content: '   ',
+      attachments: att,
+    });
+
+    await expect(
+      runToolLoop({
+        harnessId: 'native',
+        request: { input: '   ' },
+        invokeTurn: async () => ({
+          text: 'never',
+          thinking: '',
+          toolCalls: [],
+          usage: {},
+          truncated: false,
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    await expect(
+      runToolLoop({
+        harnessId: 'native',
+        request: { input: '', attachments: [] },
+        invokeTurn: async () => ({
+          text: 'never',
+          thinking: '',
+          toolCalls: [],
+          usage: {},
+          truncated: false,
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+  });
 });

@@ -59,11 +59,16 @@ function formatHistoryPrompt(
     parts.push(`[System Instructions]\n${systemPrompt}`);
   }
   if (history && history.length > 0) {
-    const lines = history.map((m) => `${m.role.toUpperCase()}: ${m.content}`);
+    const lines = history.map((m) => {
+      if (m.role === 'user' && !m.content.trim() && m.attachments && m.attachments.length > 0) {
+        return `USER: [${m.attachments.length} image attachment(s)]`;
+      }
+      return `${m.role.toUpperCase()}: ${m.content}`;
+    });
     parts.push(`[Conversation History]\n${lines.join('\n')}`);
   }
   if (parts.length === 0) return input;
-  parts.push(`[Current User Message]\n${input}`);
+  parts.push(input.trim() ? `[Current User Message]\n${input}` : '[Current User Message]');
   return parts.join('\n\n');
 }
 
@@ -184,7 +189,7 @@ export class AcpHarness implements Harness {
   }
 
   async run(request: HarnessRunRequest, runOptions: HarnessRunOptions = {}): Promise<HarnessRunResult> {
-    if (!request.input.trim()) {
+    if (!request.input.trim() && !(request.attachments && request.attachments.length > 0)) {
       throw new HarnixError('INVALID_REQUEST', 'HarnessRunRequest.input must not be empty');
     }
 

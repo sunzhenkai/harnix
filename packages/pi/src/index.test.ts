@@ -643,4 +643,77 @@ describe('@harnix/pi', () => {
     });
     expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
+
+  it('supports image-only requests without empty text blocks and still rejects empty input without attachments', async () => {
+    const msgs = toPiMessages([
+      {
+        role: 'user',
+        content: '',
+        attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }],
+      },
+    ]);
+    expect(msgs[0]?.role).toBe('user');
+    expect(msgs[0]?.content).toEqual([{ type: 'image', data: 'AAAA', mimeType: 'image/png' }]);
+
+    let capturedBody: Record<string, unknown> = {};
+    const srv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          capturedBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-img',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'pi saw image' }, finish_reason: null }],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-img',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        resolve({
+          url: `http://127.0.0.1:${port}/v1`,
+          close: () => new Promise<void>((done) => server.close(() => done())),
+        });
+      });
+    });
+
+    try {
+      const harness = new PiHarness({
+        route: {
+          adapterKind: 'openai-compatible',
+          baseUrl: srv.url,
+          modelId: 'gpt-4o',
+          apiKey: 'sk-test',
+        },
+      });
+
+      const res = await harness.run({
+        input: '',
+        attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }],
+      });
+      expect(res.text).toBe('pi saw image');
+      const sentMessages = capturedBody['messages'] as Array<{ role: string; content: unknown }>;
+      expect(sentMessages[0]?.content).toEqual([
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      ]);
+
+      await expect(harness.run({ input: '   ' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    } finally {
+      await srv.close();
+    }
+  });
 });

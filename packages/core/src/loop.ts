@@ -93,7 +93,7 @@ export async function runToolLoop(config: ToolLoopConfig): Promise<HarnessRunRes
   const { request } = config;
   const runOptions = config.options ?? {};
 
-  if (!request.input.trim()) {
+  if (!request.input.trim() && !(request.attachments && request.attachments.length > 0)) {
     throw new HarnixError('INVALID_REQUEST', 'HarnessRunRequest.input must not be empty');
   }
 

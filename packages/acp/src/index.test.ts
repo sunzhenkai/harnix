@@ -804,4 +804,55 @@ rl.on('line', (line) => {
     expect(modelsRes.models.currentModelId).toBe('claude-4-sonnet');
     expect(modelsRes.models.availableModels.map((m) => m.id)).toEqual(['claude-4-sonnet']);
   });
+
+  it('supports image-only prompt without empty text block and rejects empty input without attachments', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-img-only-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'img-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'img_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: JSON.stringify(msg.params.prompt) }
+        }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile] },
+    });
+    try {
+      const res = await harness.run({
+        input: '',
+        attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'AAAA' }],
+      });
+      expect(JSON.parse(res.text)).toEqual([{ type: 'image', mimeType: 'image/png', data: 'AAAA' }]);
+      await expect(harness.run({ input: '   ' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    } finally {
+      await harness.close();
+    }
+  });
 });

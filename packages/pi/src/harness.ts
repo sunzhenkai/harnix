@@ -126,16 +126,22 @@ export function toPiMessages(messages: readonly HarnessMessage[]): PiMessage[] {
   for (const msg of messages) {
     if (msg.role === 'user') {
       if (msg.attachments && msg.attachments.length > 0) {
+        const blocks: Array<
+          { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+        > = [];
+        if (msg.content.trim()) {
+          blocks.push({ type: 'text', text: msg.content });
+        }
+        for (const att of msg.attachments) {
+          blocks.push({
+            type: 'image' as const,
+            data: att.dataBase64,
+            mimeType: att.mimeType,
+          });
+        }
         out.push({
           role: 'user',
-          content: [
-            { type: 'text', text: msg.content },
-            ...msg.attachments.map((att) => ({
-              type: 'image' as const,
-              data: att.dataBase64,
-              mimeType: att.mimeType,
-            })),
-          ],
+          content: blocks,
           timestamp: now,
         });
       } else {
@@ -573,7 +579,7 @@ export class PiHarness implements Harness {
   }
 
   async run(request: HarnessRunRequest, runOptions: HarnessRunOptions = {}): Promise<HarnessRunResult> {
-    if (!request.input.trim()) {
+    if (!request.input.trim() && !(request.attachments && request.attachments.length > 0)) {
       throw new HarnixError('INVALID_REQUEST', 'HarnessRunRequest.input must not be empty');
     }
 
@@ -653,7 +659,12 @@ export class PiHarness implements Harness {
     ]);
 
     const initialModel = buildPiModel(this.options.route, {
-      hasImages: Boolean(request.attachments && request.attachments.length > 0),
+      hasImages: contextHasImages({
+        systemPrompt: '',
+        messages: [...historyMessages, ...promptMessages].filter(
+          (m): m is PiMessage => m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
+        ),
+      }),
     });
 
     const onPayload = buildOnPayload(

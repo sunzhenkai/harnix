@@ -93,15 +93,19 @@ function toOpenAiMessages(
       out.push({ role: 'system', content: msg.content });
     } else if (msg.role === 'user') {
       if (msg.attachments && msg.attachments.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.content.trim()) {
+          parts.push({ type: 'text', text: msg.content });
+        }
+        for (const att of msg.attachments) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` },
+          });
+        }
         out.push({
           role: 'user',
-          content: [
-            { type: 'text', text: msg.content },
-            ...msg.attachments.map((att) => ({
-              type: 'image_url',
-              image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` },
-            })),
-          ],
+          content: parts,
         });
       } else {
         out.push({ role: 'user', content: msg.content });
@@ -145,19 +149,23 @@ function toAnthropicMessages(messages: readonly HarnessMessage[]): {
     }
     if (msg.role === 'user') {
       if (msg.attachments && msg.attachments.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (msg.content.trim()) {
+          blocks.push({ type: 'text', text: msg.content });
+        }
+        for (const att of msg.attachments) {
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: att.mimeType,
+              data: att.dataBase64,
+            },
+          });
+        }
         out.push({
           role: 'user',
-          content: [
-            { type: 'text', text: msg.content },
-            ...msg.attachments.map((att) => ({
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: att.mimeType,
-                data: att.dataBase64,
-              },
-            })),
-          ],
+          content: blocks,
         });
       } else {
         out.push({ role: 'user', content: msg.content });

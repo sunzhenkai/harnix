@@ -740,7 +740,10 @@ export class AcpClient {
       : undefined;
 
     try {
-      const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text }];
+      const promptBlocks: Array<Record<string, unknown>> = [];
+      if (text.trim()) {
+        promptBlocks.push({ type: 'text', text });
+      }
       if (attachments && attachments.length > 0) {
         for (const att of attachments) {
           if (att.kind === 'image') {
@@ -751,6 +754,9 @@ export class AcpClient {
             });
           }
         }
+      }
+      if (promptBlocks.length === 0) {
+        promptBlocks.push({ type: 'text', text });
       }
 
       const outcomePromise = this.conn

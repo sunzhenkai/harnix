@@ -427,4 +427,64 @@ describe('@harnix/native', () => {
     expect(bodies[0]?.['output_config']).toEqual({ effort: 'medium' });
     expect(bodies[0]?.['temperature']).toBeUndefined();
   });
+
+  it('supports image-only requests without empty text blocks for OpenAI and Anthropic', async () => {
+    const openaiBodies: Array<Record<string, unknown>> = [];
+    const openaiHarness = new NativeHarness({
+      provider: {
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-4o',
+        fetchFn: async (_url, init) => {
+          openaiBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          const sse = [
+            `data: ${JSON.stringify({ choices: [{ delta: { content: 'cat photo' } }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('');
+          return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        },
+      },
+    });
+
+    const openaiRes = await openaiHarness.run({
+      input: '',
+      attachments: [{ kind: 'image', mimeType: 'image/png', dataBase64: 'iVBOR' }],
+    });
+    expect(openaiRes.text).toBe('cat photo');
+    const openaiMsgs = openaiBodies[0]?.['messages'] as Array<{ role: string; content: unknown }>;
+    expect(openaiMsgs[0]?.content).toEqual([
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBOR' } },
+    ]);
+
+    await expect(openaiHarness.run({ input: '  ' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicHarness = new NativeHarness({
+      provider: {
+        kind: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant',
+        model: 'claude-sonnet-4',
+        fetchFn: async (_url, init) => {
+          anthropicBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          const sse = [
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'claude saw image' } })}\n\n`,
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+          ].join('');
+          return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        },
+      },
+    });
+
+    const anthropicRes = await anthropicHarness.run({
+      input: '',
+      attachments: [{ kind: 'image', mimeType: 'image/jpeg', dataBase64: '/9j/' }],
+    });
+    expect(anthropicRes.text).toBe('claude saw image');
+    const anthropicMsgs = anthropicBodies[0]?.['messages'] as Array<{ role: string; content: unknown }>;
+    expect(anthropicMsgs[0]?.content).toEqual([
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/' } },
+    ]);
+  });
 });

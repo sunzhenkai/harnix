@@ -7,12 +7,18 @@ import {
   combineSignals,
   HarnixError,
   type HarnessAttachment,
+  type HarnessLivenessInfo,
   type PermissionDecision,
   type PermissionHandler,
   type PermissionRequest,
 } from '@harnix/core';
 import { decodePermissionRequest, decodeSessionUpdate, type AcpDecodedEvent } from './events.js';
 import { JsonRpcConn, type JsonRpcStreamEndpoint } from './jsonrpc.js';
+import {
+  createProcessLivenessProbe,
+  evaluateProcessActivity,
+  type AcpProcessSample,
+} from './liveness.js';
 
 export interface AcpAgentSpawnConfig {
   readonly command: string;
@@ -221,12 +227,14 @@ export function extractModelsFromSessionPayload(payload: unknown): AcpSessionMod
 export interface AcpPromptHandlers {
   readonly onEvent?: (event: AcpDecodedEvent) => void;
   readonly onPermission?: PermissionHandler;
+  readonly onLiveness?: (info: HarnessLivenessInfo) => void;
 }
 
 export interface AcpEndpoint extends JsonRpcStreamEndpoint {
   close(): Promise<void>;
   stderrTail(): string;
   isAlive?(): boolean;
+  probeLiveness?(options?: { readonly baseline?: boolean }): Promise<AcpProcessSample>;
 }
 
 function waitWithCancel(ms: number): { promise: Promise<'timeout'>; cancel: () => void } {
@@ -284,8 +292,10 @@ export function spawnAcpProcess(config: AcpAgentSpawnConfig): AcpEndpoint {
   }
 
   let stderrBuf = '';
+  let stderrBytes = 0;
   let exited = false;
   child.stderr?.on('data', (chunk: Buffer) => {
+    stderrBytes += chunk.length;
     stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-4096);
   });
   child.on('error', (err: Error) => {
@@ -304,11 +314,17 @@ export function spawnAcpProcess(config: AcpAgentSpawnConfig): AcpEndpoint {
     });
   });
 
+  const isAlive = () => !exited && child.exitCode === null && !child.killed;
+
   return {
     stdin: child.stdin,
     stdout: child.stdout,
     stderrTail: () => stderrBuf.trim(),
-    isAlive: () => !exited && child.exitCode === null && !child.killed,
+    isAlive,
+    probeLiveness: createProcessLivenessProbe(child.pid, {
+      isAlive,
+      getStderrBytes: () => stderrBytes,
+    }),
     close: async () => {
       try {
         child.stdin?.end();
@@ -547,12 +563,51 @@ interface ActivePrompt {
   readonly signal?: AbortSignal;
   cancelled: boolean;
   pendingPermissions: number;
+  readonly activeTools: Map<string, string>;
+  lastActivityAt: number;
+  emittedWaiting: boolean;
   waiters: Array<() => void>;
   onActivity: () => void;
   nextActivity: () => Promise<void>;
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+const LIVENESS_RECHECK_CAP_MS = 30_000;
+
+function isTerminalToolStatus(status: string): boolean {
+  const lower = status.trim().toLowerCase();
+  return (
+    lower === 'completed' ||
+    lower === 'failed' ||
+    lower === 'cancelled' ||
+    lower === 'canceled' ||
+    lower === 'error'
+  );
+}
+
+function formatSilentDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}m${sec}s` : `${sec}s`;
+}
+
+function formatLivenessMessage(info: Omit<HarnessLivenessInfo, 'message'>): string {
+  const details: string[] = [`silent ${formatSilentDuration(info.silentMs)}`];
+  if (info.childProcessCount !== undefined && info.childProcessCount > 0) {
+    details.push(
+      `${info.childProcessCount} child ${info.childProcessCount === 1 ? 'proc' : 'procs'}`,
+    );
+  }
+  if (info.cpuActive) details.push('CPU active');
+  if (info.stderrActive) details.push('stderr active');
+
+  if (info.status === 'waiting_tool' && info.activeTools && info.activeTools.length > 0) {
+    const names = [...new Set(info.activeTools)].slice(0, 3).join(', ');
+    return `Waiting on ${names} (${details.join(' · ')})`;
+  }
+  return `ACP agent process active (${details.join(' · ')})`;
+}
 
 /**
  * ACP JSON-RPC 2.0 client managing initialization, sessions, prompt streaming, permissions, and cancellation.
@@ -717,8 +772,12 @@ export class AcpClient {
       signal,
       cancelled: false,
       pendingPermissions: 0,
+      activeTools: new Map<string, string>(),
+      lastActivityAt: Date.now(),
+      emittedWaiting: false,
       waiters: [],
       onActivity: () => {
+        active.lastActivityAt = Date.now();
         const list = active.waiters.splice(0);
         for (const w of list) w();
       },
@@ -769,8 +828,15 @@ export class AcpClient {
           (error) => ({ ok: false as const, error }),
         );
 
+      let prevSample = await this.endpoint.probeLiveness?.({ baseline: true }).catch(() => undefined);
+      let lastSampleAt = Date.now();
+      const sampleRefreshIntervalMs = Math.min(Math.max(Math.floor(this.idleTimeoutMs / 2), 1_000), 10_000);
+
       while (true) {
-        const idle = active.pendingPermissions === 0 ? waitWithCancel(this.idleTimeoutMs) : undefined;
+        const waitMs = active.emittedWaiting
+          ? Math.min(this.idleTimeoutMs, LIVENESS_RECHECK_CAP_MS)
+          : this.idleTimeoutMs;
+        const idle = active.pendingPermissions === 0 ? waitWithCancel(waitMs) : undefined;
         const racers: Array<
           Promise<
             | { kind: 'outcome'; outcome: Awaited<typeof outcomePromise> }
@@ -792,7 +858,13 @@ export class AcpClient {
           idle?.cancel();
         }
 
-        if (race.kind === 'activity') continue;
+        if (race.kind === 'activity') {
+          if (this.endpoint.probeLiveness && Date.now() - lastSampleAt >= sampleRefreshIntervalMs) {
+            prevSample = await this.endpoint.probeLiveness({ baseline: true }).catch(() => prevSample);
+            lastSampleAt = Date.now();
+          }
+          continue;
+        }
 
         if (race.kind === 'outcome') {
           if (!race.outcome.ok) {
@@ -810,14 +882,89 @@ export class AcpClient {
           return race.outcome.stopReason;
         }
 
-        active.cancelled = true;
-        await this.cancel(sessionId).catch(() => {});
         if (race.kind === 'abort') {
+          active.cancelled = true;
+          await this.cancel(sessionId).catch(() => {});
+          if (signal?.reason instanceof HarnixError) {
+            throw signal.reason;
+          }
           throw new HarnixError('CANCELLED', 'ACP prompt cancelled by caller');
         }
-        throw new HarnixError('TIMEOUT', `ACP prompt idle timeout after ${this.idleTimeoutMs}ms`, {
-          retryable: true,
-        });
+
+        // race.kind === 'idle': verify peer liveness before cancelling.
+        if (!this.isAlive()) {
+          const tail = this.endpoint.stderrTail();
+          throw new HarnixError(
+            'ACP_PROCESS_ERROR',
+            tail ? `ACP process exited unexpectedly: ${tail}` : 'ACP process exited unexpectedly',
+          );
+        }
+
+        const currSample = await this.endpoint.probeLiveness?.().catch(() => undefined);
+        const evalResult = evaluateProcessActivity(prevSample, currSample);
+        prevSample = currSample;
+        lastSampleAt = Date.now();
+
+        if (!evalResult.alive) {
+          const tail = this.endpoint.stderrTail();
+          throw new HarnixError(
+            'ACP_PROCESS_ERROR',
+            tail ? `ACP process exited unexpectedly: ${tail}` : 'ACP process exited unexpectedly',
+          );
+        }
+
+        const activeTools = [...active.activeTools.values()];
+        const silentMs = Math.max(0, Date.now() - active.lastActivityAt);
+
+        if (activeTools.length > 0) {
+          active.emittedWaiting = true;
+          const baseInfo: Omit<HarnessLivenessInfo, 'message'> = {
+            status: 'waiting_tool',
+            silentMs,
+            processAlive: true,
+            activeTools,
+            ...(evalResult.childProcessCount !== undefined
+              ? { childProcessCount: evalResult.childProcessCount }
+              : {}),
+            cpuActive: evalResult.cpuActive,
+            stderrActive: evalResult.stderrActive,
+          };
+          active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
+          continue;
+        }
+
+        if (evalResult.hasActivity) {
+          active.emittedWaiting = true;
+          const baseInfo: Omit<HarnessLivenessInfo, 'message'> = {
+            status: 'process_active',
+            silentMs,
+            processAlive: true,
+            ...(evalResult.childProcessCount !== undefined
+              ? { childProcessCount: evalResult.childProcessCount }
+              : {}),
+            cpuActive: evalResult.cpuActive,
+            stderrActive: evalResult.stderrActive,
+          };
+          active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
+          continue;
+        }
+
+        // If the peer was previously confirmed active (e.g. a child process just exited),
+        // grant one full idleTimeoutMs grace window for it to process results and respond
+        // before declaring a timeout.
+        if (active.emittedWaiting) {
+          active.emittedWaiting = false;
+          active.lastActivityAt = Date.now();
+          continue;
+        }
+
+        active.cancelled = true;
+        await this.cancel(sessionId).catch(() => {});
+        throw new HarnixError(
+          'TIMEOUT',
+          `ACP prompt idle timeout after ${this.idleTimeoutMs}ms (no active tools or process activity)`,
+          { retryable: true },
+        );
       }
     } finally {
       if (signal && onAbortListener) {
@@ -844,8 +991,33 @@ export class AcpClient {
     const active = this.active.get(sessionId);
     if (!active || active.cancelled) return;
 
-    active.onActivity();
     const decoded = decodeSessionUpdate(params);
+    if (decoded.kind === 'tool_call') {
+      const key = decoded.toolCallId || decoded.toolName || 'tool';
+      if (isTerminalToolStatus(decoded.toolStatus)) {
+        active.activeTools.delete(key);
+      } else {
+        active.activeTools.set(key, decoded.toolName || 'tool');
+      }
+    } else if (decoded.kind === 'tool_call_update') {
+      const key = decoded.toolCallId || decoded.toolName || 'tool';
+      if (isTerminalToolStatus(decoded.toolStatus)) {
+        active.activeTools.delete(key);
+      } else if (key && !active.activeTools.has(key)) {
+        active.activeTools.set(key, decoded.toolName || 'tool');
+      }
+    }
+
+    if (active.emittedWaiting) {
+      active.emittedWaiting = false;
+      active.handlers.onLiveness?.({
+        status: 'active',
+        silentMs: 0,
+        processAlive: true,
+      });
+    }
+
+    active.onActivity();
     if (decoded.kind !== 'ignored') {
       active.handlers.onEvent?.(decoded);
     }

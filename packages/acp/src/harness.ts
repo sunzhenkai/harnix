@@ -10,6 +10,7 @@ import {
   type Harness,
   type HarnessCapabilities,
   type HarnessEvent,
+  type HarnessLivenessInfo,
   type HarnessMessage,
   type HarnessRunOptions,
   type HarnessRunRequest,
@@ -344,11 +345,15 @@ export class AcpHarness implements Harness {
           return decision;
         };
 
+        const onLiveness = (liveness: HarnessLivenessInfo) => {
+          enqueueEmit(emitter.emit({ type: 'agent.liveness', liveness }));
+        };
+
         try {
           const rawStopReason = await conn.client.prompt(
             conn.remoteSessionId,
             promptText,
-            { onEvent: onAcpEvent, onPermission },
+            { onEvent: onAcpEvent, onPermission, onLiveness },
             signal,
             request.attachments,
           );

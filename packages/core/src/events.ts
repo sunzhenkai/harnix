@@ -1,5 +1,6 @@
 import type { HarnixError } from './errors.js';
 import type {
+  HarnessLivenessInfo,
   HarnessPlanEntry,
   HarnessRunResult,
   HarnessSlashCommand,
@@ -48,6 +49,7 @@ export type HarnessEvent =
     })
   | (HarnessEventBase & { readonly type: 'agent.mode_updated'; readonly modeId: string })
   | (HarnessEventBase & { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] })
+  | (HarnessEventBase & { readonly type: 'agent.liveness'; readonly liveness: HarnessLivenessInfo })
   | (HarnessEventBase & { readonly type: 'permission.requested'; readonly request: PermissionRequest })
   | (HarnessEventBase & {
       readonly type: 'permission.resolved';
@@ -88,6 +90,7 @@ export type HarnessEventPayload =
   | { readonly type: 'agent.commands_updated'; readonly commands: readonly HarnessSlashCommand[] }
   | { readonly type: 'agent.mode_updated'; readonly modeId: string }
   | { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] }
+  | { readonly type: 'agent.liveness'; readonly liveness: HarnessLivenessInfo }
   | { readonly type: 'permission.requested'; readonly request: PermissionRequest }
   | {
       readonly type: 'permission.resolved';

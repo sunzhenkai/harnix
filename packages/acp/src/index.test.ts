@@ -8,8 +8,11 @@ import {
   AcpAgentPool,
   AcpHarness,
   JsonRpcConn,
+  evaluateProcessActivity,
   extractModelsFromSessionPayload,
   listAcpAgentModels,
+  parseLinuxProcStat,
+  parsePsCpuTimeCentiseconds,
   probeAcpAgent,
 } from './index.js';
 
@@ -854,5 +857,256 @@ rl.on('line', (line) => {
     } finally {
       await harness.close();
     }
+  });
+
+  it('does not kill silent prompt while an ACP tool_call is in_progress and emits liveness events', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-long-tool-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'long-tool-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'lt_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc_bg_1',
+          name: 'run_command',
+          status: 'in_progress',
+          title: 'long-task.sh'
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Running in background...' }
+        }
+      }
+    });
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc_bg_1',
+            name: 'run_command',
+            status: 'completed',
+            rawOutput: 'done'
+          }
+        }
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: ' All synced.' }
+          }
+        }
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }, 220);
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 70, promptTimeoutMs: 5_000 },
+    });
+    const livenessEvents: Array<Extract<HarnessEvent, { type: 'agent.liveness' }>['liveness']> = [];
+    try {
+      const res = await harness.run(
+        { input: 'sync fleet' },
+        {
+          onEvent: (e) => {
+            if (e.type === 'agent.liveness') livenessEvents.push(e.liveness);
+          },
+        },
+      );
+      expect(res.text).toBe('Running in background... All synced.');
+      expect(livenessEvents.some((l) => l.status === 'waiting_tool' && l.activeTools?.includes('run_command'))).toBe(
+        true,
+      );
+      expect(livenessEvents.some((l) => l.status === 'active')).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('keeps waiting when ACP child process tree is active even without tool_call events', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-child-proc-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'child-proc-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'cp_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 380)'], { stdio: 'ignore' });
+    child.once('exit', () => {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'child finished' }
+          }
+        }
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 130, promptTimeoutMs: 5_000 },
+    });
+    const livenessEvents: Array<Extract<HarnessEvent, { type: 'agent.liveness' }>['liveness']> = [];
+    try {
+      const res = await harness.run(
+        { input: 'run child' },
+        {
+          onEvent: (e) => {
+            if (e.type === 'agent.liveness') livenessEvents.push(e.liveness);
+          },
+        },
+      );
+      expect(res.text).toBe('child finished');
+      expect(
+        livenessEvents.some((l) => l.status === 'process_active' && (l.childProcessCount ?? 0) >= 1),
+      ).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('still enforces overall promptTimeoutMs as TIMEOUT even when a tool_call stays in_progress', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-hard-timeout-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'stuck-tool-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'ht_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc_stuck', name: 'run_command', status: 'in_progress' }
+      }
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 60, promptTimeoutMs: 180 },
+    });
+    try {
+      await harness.run({ input: 'hang tool' });
+      expect.unreachable('should have thrown TIMEOUT');
+    } catch (error) {
+      expect(isHarnixError(error, 'TIMEOUT')).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('parses Linux /proc stat, BSD ps cputime, and evaluates process activity thresholds', () => {
+    const stat = parseLinuxProcStat(
+      '4210 (Web (Content) Worker) S 100 4200 4200 0 -1 4194304 10 0 0 0 15 7 0 0 20 0 1 0 12345 0 0',
+    );
+    expect(stat).toEqual({ pid: 4210, ppid: 100, pgrp: 4200, state: 'S', cpuTicks: 22 });
+    expect(parsePsCpuTimeCentiseconds('0:01.25')).toBe(125);
+    expect(parsePsCpuTimeCentiseconds('01:02:03')).toBe(372_300);
+    expect(parsePsCpuTimeCentiseconds('1-00:00:05')).toBe(8_640_500);
+
+    // 1-tick jitter without children or stderr growth is ignored
+    const jitter = evaluateProcessActivity(
+      { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 0 },
+      { alive: true, childProcessCount: 0, cpuTicks: 11, stderrBytes: 0 },
+    );
+    expect(jitter.hasActivity).toBe(false);
+
+    // Sustained CPU delta or child process or stderr output counts as active
+    expect(
+      evaluateProcessActivity(
+        { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 0 },
+        { alive: true, childProcessCount: 0, cpuTicks: 14, stderrBytes: 0 },
+      ).hasActivity,
+    ).toBe(true);
+    expect(
+      evaluateProcessActivity(
+        { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 0 },
+        { alive: true, childProcessCount: 1, cpuTicks: 10, stderrBytes: 0 },
+      ).hasActivity,
+    ).toBe(true);
+    expect(
+      evaluateProcessActivity(
+        { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 0 },
+        { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 32 },
+      ).hasActivity,
+    ).toBe(true);
+    expect(
+      evaluateProcessActivity(
+        { alive: true, childProcessCount: 0, cpuTicks: 10, stderrBytes: 0 },
+        { alive: false, stderrBytes: 0 },
+      ).alive,
+    ).toBe(false);
   });
 });

@@ -6,6 +6,7 @@ import {
   allowAllPermissions,
   combineSignals,
   HarnixError,
+  type AcpIdleTimeoutAction,
   type HarnessAttachment,
   type HarnessLivenessInfo,
   type PermissionDecision,
@@ -31,6 +32,7 @@ export interface AcpAgentSpawnConfig {
   readonly initTimeoutMs?: number;
   readonly promptTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
+  readonly idleTimeoutAction?: AcpIdleTimeoutAction;
   readonly maxLineBytes?: number;
   readonly clientInfo?: {
     readonly name: string;
@@ -566,6 +568,7 @@ interface ActivePrompt {
   readonly activeTools: Map<string, string>;
   lastActivityAt: number;
   emittedWaiting: boolean;
+  emittedSuspectedStuck: boolean;
   waiters: Array<() => void>;
   onActivity: () => void;
   nextActivity: () => Promise<void>;
@@ -602,6 +605,12 @@ function formatLivenessMessage(info: Omit<HarnessLivenessInfo, 'message'>): stri
   if (info.cpuActive) details.push('CPU active');
   if (info.stderrActive) details.push('stderr active');
 
+  if (info.status === 'active') {
+    return 'ACP agent resumed activity';
+  }
+  if (info.status === 'suspected_stuck') {
+    return `ACP agent suspected stuck (${details.join(' · ')})`;
+  }
   if (info.status === 'waiting_tool' && info.activeTools && info.activeTools.length > 0) {
     const names = [...new Set(info.activeTools)].slice(0, 3).join(', ');
     return `Waiting on ${names} (${details.join(' · ')})`;
@@ -616,13 +625,18 @@ export class AcpClient {
   private readonly conn: JsonRpcConn;
   private readonly active = new Map<string, ActivePrompt>();
   private readonly idleTimeoutMs: number;
+  private readonly idleTimeoutAction: AcpIdleTimeoutAction;
   private readonly clientInfo: { name: string; title: string; version: string };
 
   constructor(
     private readonly endpoint: AcpEndpoint,
-    options: Pick<AcpAgentSpawnConfig, 'idleTimeoutMs' | 'clientInfo' | 'maxLineBytes'> = {},
+    options: Pick<
+      AcpAgentSpawnConfig,
+      'idleTimeoutMs' | 'idleTimeoutAction' | 'clientInfo' | 'maxLineBytes'
+    > = {},
   ) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.idleTimeoutAction = options.idleTimeoutAction ?? 'abort';
     this.clientInfo = {
       name: options.clientInfo?.name ?? 'harnix',
       title: options.clientInfo?.title ?? 'Harnix ACP Client',
@@ -767,14 +781,16 @@ export class AcpClient {
     signal?: AbortSignal,
     attachments?: readonly HarnessAttachment[],
   ): Promise<string> {
+    const promptStartedAt = Date.now();
     const active: ActivePrompt = {
       handlers,
       signal,
       cancelled: false,
       pendingPermissions: 0,
       activeTools: new Map<string, string>(),
-      lastActivityAt: Date.now(),
+      lastActivityAt: promptStartedAt,
       emittedWaiting: false,
+      emittedSuspectedStuck: false,
       waiters: [],
       onActivity: () => {
         active.lastActivityAt = Date.now();
@@ -859,6 +875,21 @@ export class AcpClient {
         }
 
         if (race.kind === 'activity') {
+          if (active.emittedWaiting || active.emittedSuspectedStuck) {
+            active.emittedWaiting = false;
+            active.emittedSuspectedStuck = false;
+            const resumedInfo: Omit<HarnessLivenessInfo, 'message'> = {
+              status: 'active',
+              silentMs: 0,
+              elapsedMs: Math.max(0, Date.now() - promptStartedAt),
+              processAlive: true,
+              activeTools: [...active.activeTools.values()],
+            };
+            active.handlers.onLiveness?.({
+              ...resumedInfo,
+              message: formatLivenessMessage(resumedInfo),
+            });
+          }
           if (this.endpoint.probeLiveness && Date.now() - lastSampleAt >= sampleRefreshIntervalMs) {
             prevSample = await this.endpoint.probeLiveness({ baseline: true }).catch(() => prevSample);
             lastSampleAt = Date.now();
@@ -914,13 +945,18 @@ export class AcpClient {
         }
 
         const activeTools = [...active.activeTools.values()];
-        const silentMs = Math.max(0, Date.now() - active.lastActivityAt);
+        const now = Date.now();
+        const silentMs = Math.max(0, now - active.lastActivityAt);
+        const elapsedMs = Math.max(0, now - promptStartedAt);
+        const rawStderr = this.endpoint.stderrTail().trim();
+        const stderrTail = rawStderr ? rawStderr.slice(-400) : undefined;
 
         if (activeTools.length > 0) {
           active.emittedWaiting = true;
           const baseInfo: Omit<HarnessLivenessInfo, 'message'> = {
             status: 'waiting_tool',
             silentMs,
+            elapsedMs,
             processAlive: true,
             activeTools,
             ...(evalResult.childProcessCount !== undefined
@@ -928,6 +964,7 @@ export class AcpClient {
               : {}),
             cpuActive: evalResult.cpuActive,
             stderrActive: evalResult.stderrActive,
+            ...(stderrTail ? { stderrTail } : {}),
           };
           active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;
@@ -938,12 +975,14 @@ export class AcpClient {
           const baseInfo: Omit<HarnessLivenessInfo, 'message'> = {
             status: 'process_active',
             silentMs,
+            elapsedMs,
             processAlive: true,
             ...(evalResult.childProcessCount !== undefined
               ? { childProcessCount: evalResult.childProcessCount }
               : {}),
             cpuActive: evalResult.cpuActive,
             stderrActive: evalResult.stderrActive,
+            ...(stderrTail ? { stderrTail } : {}),
           };
           active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;
@@ -951,10 +990,30 @@ export class AcpClient {
 
         // If the peer was previously confirmed active (e.g. a child process just exited),
         // grant one full idleTimeoutMs grace window for it to process results and respond
-        // before declaring a timeout.
-        if (active.emittedWaiting) {
+        // before declaring suspected stuck or idle timeout.
+        if (active.emittedWaiting && !active.emittedSuspectedStuck) {
           active.emittedWaiting = false;
           active.lastActivityAt = Date.now();
+          continue;
+        }
+
+        if (this.idleTimeoutAction === 'warn') {
+          active.emittedWaiting = true;
+          active.emittedSuspectedStuck = true;
+          const baseInfo: Omit<HarnessLivenessInfo, 'message'> = {
+            status: 'suspected_stuck',
+            silentMs,
+            elapsedMs,
+            processAlive: true,
+            activeTools,
+            ...(evalResult.childProcessCount !== undefined
+              ? { childProcessCount: evalResult.childProcessCount }
+              : {}),
+            cpuActive: evalResult.cpuActive,
+            stderrActive: evalResult.stderrActive,
+            ...(stderrTail ? { stderrTail } : {}),
+          };
+          active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;
         }
 

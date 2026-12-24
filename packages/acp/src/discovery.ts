@@ -4,7 +4,11 @@ import { access } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { AcpAgentEntry } from '@harnix/core';
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_MS,
+  DEFAULT_ACP_PROMPT_TIMEOUT_MS,
+  type AcpAgentEntry,
+} from '@harnix/core';
 import { lookPath } from './client.js';
 
 const execFileAsync = promisify(execFile);
@@ -390,8 +394,8 @@ export async function discoverLocalAgents(
         envPassthrough: [...preset.defaultEnvPassthrough],
         cwdPolicy: 'workspace',
         initTimeoutMs: 30_000,
-        promptTimeoutMs: 600_000,
-        idleTimeoutMs: 120_000,
+        promptTimeoutMs: DEFAULT_ACP_PROMPT_TIMEOUT_MS,
+        idleTimeoutMs: DEFAULT_ACP_IDLE_TIMEOUT_MS,
         permission: {
           mode: 'ask',
           allowRead: true,

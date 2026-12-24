@@ -130,16 +130,18 @@ export interface HarnessUsage {
   readonly totalTokens?: number;
 }
 
-export type HarnessLivenessStatus = 'active' | 'waiting_tool' | 'process_active';
+export type HarnessLivenessStatus = 'active' | 'waiting_tool' | 'process_active' | 'suspected_stuck';
 
 export interface HarnessLivenessInfo {
   readonly status: HarnessLivenessStatus;
   readonly silentMs: number;
+  readonly elapsedMs?: number;
   readonly processAlive: boolean;
   readonly activeTools?: readonly string[];
   readonly childProcessCount?: number;
   readonly cpuActive?: boolean;
   readonly stderrActive?: boolean;
+  readonly stderrTail?: string;
   readonly message?: string;
 }
 

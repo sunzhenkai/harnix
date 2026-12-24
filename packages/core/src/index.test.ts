@@ -562,4 +562,56 @@ describe('@harnix/core', () => {
       }),
     ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
   });
+
+  it('defaults ACP promptTimeoutMs to 0 (unlimited) and validates promptTimeoutMs / idleTimeoutAction', () => {
+    const normalized = normalizeHarnixSettings({
+      acp: {
+        agents: {
+          a1: { id: 'a1', name: 'A1', enabled: true, command: 'agy', args: ['acp'] },
+          a2: {
+            id: 'a2',
+            name: 'A2',
+            enabled: true,
+            command: 'agy',
+            args: ['acp'],
+            promptTimeoutMs: 0,
+            idleTimeoutMs: 180_000,
+            idleTimeoutAction: 'warn',
+          },
+          a3: {
+            id: 'a3',
+            name: 'A3',
+            enabled: true,
+            command: 'agy',
+            args: ['acp'],
+            promptTimeoutMs: 7_200_000,
+            idleTimeoutAction: 'abort',
+          },
+        },
+      },
+    });
+    expect(normalized.acp.agents['a1']?.promptTimeoutMs).toBe(0);
+    expect(normalized.acp.agents['a2']?.promptTimeoutMs).toBe(0);
+    expect(normalized.acp.agents['a2']?.idleTimeoutAction).toBe('warn');
+    expect(normalized.acp.agents['a3']?.promptTimeoutMs).toBe(7_200_000);
+    expect(normalized.acp.agents['a3']?.idleTimeoutAction).toBe('abort');
+
+    expect(() =>
+      normalizeHarnixSettings({
+        acp: { agents: { bad: { id: 'bad', name: 'Bad', command: 'agy', promptTimeoutMs: -1 } } },
+      }),
+    ).toThrowError(HarnixError);
+    expect(() =>
+      normalizeHarnixSettings({
+        acp: { agents: { bad: { id: 'bad', name: 'Bad', command: 'agy', promptTimeoutMs: 1000 } } },
+      }),
+    ).toThrowError(HarnixError);
+    expect(() =>
+      normalizeHarnixSettings({
+        acp: {
+          agents: { bad: { id: 'bad', name: 'Bad', command: 'agy', idleTimeoutAction: 'kill' } },
+        },
+      }),
+    ).toThrowError(HarnixError);
+  });
 });

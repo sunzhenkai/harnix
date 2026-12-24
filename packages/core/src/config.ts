@@ -71,6 +71,11 @@ export interface AcpAgentPermissionSettings {
   readonly allowExecute: boolean;
 }
 
+export type AcpIdleTimeoutAction = 'abort' | 'warn';
+
+export const DEFAULT_ACP_PROMPT_TIMEOUT_MS = 0;
+export const DEFAULT_ACP_IDLE_TIMEOUT_MS = 120_000;
+
 export interface AcpAgentEntry {
   readonly id: string;
   readonly name: string;
@@ -83,6 +88,7 @@ export interface AcpAgentEntry {
   readonly initTimeoutMs: number;
   readonly promptTimeoutMs: number;
   readonly idleTimeoutMs: number;
+  readonly idleTimeoutAction?: AcpIdleTimeoutAction;
   readonly permission: AcpAgentPermissionSettings;
 }
 
@@ -329,6 +335,15 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
       }
     }
 
+    const rawIdleAction = agentObj['idleTimeoutAction'];
+    let idleTimeoutAction: AcpIdleTimeoutAction | undefined;
+    if (rawIdleAction !== undefined) {
+      if (rawIdleAction !== 'abort' && rawIdleAction !== 'warn') {
+        throw invalidConfig(`acp.agents.${id}.idleTimeoutAction`, 'must be abort or warn');
+      }
+      idleTimeoutAction = rawIdleAction;
+    }
+
     agents[id] = {
       id: asString(agentObj['id'], id),
       name: asString(agentObj['name']),
@@ -339,8 +354,11 @@ export function normalizeHarnixSettings(input?: unknown): HarnixSettings {
       ...(envOverrides !== undefined ? { envOverrides } : {}),
       cwdPolicy: cwdRaw,
       initTimeoutMs: asNumber(agentObj['initTimeoutMs'], 30_000) || 30_000,
-      promptTimeoutMs: asNumber(agentObj['promptTimeoutMs'], 600_000) || 600_000,
-      idleTimeoutMs: asNumber(agentObj['idleTimeoutMs'], 120_000) || 120_000,
+      promptTimeoutMs: asNumber(agentObj['promptTimeoutMs'], DEFAULT_ACP_PROMPT_TIMEOUT_MS),
+      idleTimeoutMs:
+        asNumber(agentObj['idleTimeoutMs'], DEFAULT_ACP_IDLE_TIMEOUT_MS) ||
+        DEFAULT_ACP_IDLE_TIMEOUT_MS,
+      ...(idleTimeoutAction !== undefined ? { idleTimeoutAction } : {}),
       permission: {
         mode: permModeRaw,
         allowRead: asBoolean(permObj['allowRead'], false),
@@ -596,8 +614,17 @@ export function validateHarnixSettings(settings: HarnixSettings): void {
     }
 
     checkRange(agent.initTimeoutMs, 1_000, 120_000, `${prefix}.initTimeoutMs`);
-    checkRange(agent.promptTimeoutMs, 5_000, 3_600_000, `${prefix}.promptTimeoutMs`);
-    checkRange(agent.idleTimeoutMs, 5_000, 600_000, `${prefix}.idleTimeoutMs`);
+    if (agent.promptTimeoutMs !== 0) {
+      checkRange(agent.promptTimeoutMs, 5_000, 86_400_000, `${prefix}.promptTimeoutMs`);
+    }
+    checkRange(agent.idleTimeoutMs, 5_000, 3_600_000, `${prefix}.idleTimeoutMs`);
+    if (
+      agent.idleTimeoutAction !== undefined &&
+      agent.idleTimeoutAction !== 'abort' &&
+      agent.idleTimeoutAction !== 'warn'
+    ) {
+      throw invalidConfig(`${prefix}.idleTimeoutAction`, 'must be abort or warn');
+    }
 
     if (settings.acp.defaults.readonlyOnly && (agent.permission.allowWrite || agent.permission.allowExecute)) {
       throw invalidConfig(

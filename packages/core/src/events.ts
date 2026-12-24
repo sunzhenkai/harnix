@@ -48,6 +48,7 @@ export type HarnessEvent =
       readonly commands: readonly HarnessSlashCommand[];
     })
   | (HarnessEventBase & { readonly type: 'agent.mode_updated'; readonly modeId: string })
+  | (HarnessEventBase & { readonly type: 'agent.session_bound'; readonly remoteSessionId: string })
   | (HarnessEventBase & { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] })
   | (HarnessEventBase & { readonly type: 'agent.liveness'; readonly liveness: HarnessLivenessInfo })
   | (HarnessEventBase & { readonly type: 'permission.requested'; readonly request: PermissionRequest })
@@ -89,6 +90,7 @@ export type HarnessEventPayload =
   | { readonly type: 'plan.updated'; readonly entries: readonly HarnessPlanEntry[] }
   | { readonly type: 'agent.commands_updated'; readonly commands: readonly HarnessSlashCommand[] }
   | { readonly type: 'agent.mode_updated'; readonly modeId: string }
+  | { readonly type: 'agent.session_bound'; readonly remoteSessionId: string }
   | { readonly type: 'agent.config_updated'; readonly options: readonly unknown[] }
   | { readonly type: 'agent.liveness'; readonly liveness: HarnessLivenessInfo }
   | { readonly type: 'permission.requested'; readonly request: PermissionRequest }

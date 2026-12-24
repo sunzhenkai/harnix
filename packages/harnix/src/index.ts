@@ -142,6 +142,9 @@ export function createHarness(options: CreateHarnessOptions): Harness {
       initTimeoutMs: entry.initTimeoutMs,
       promptTimeoutMs: entry.promptTimeoutMs,
       idleTimeoutMs: entry.idleTimeoutMs,
+      ...(entry.idleTimeoutAction !== undefined
+        ? { idleTimeoutAction: entry.idleTimeoutAction }
+        : {}),
       clientInfo: options.clientInfo,
     },
   });

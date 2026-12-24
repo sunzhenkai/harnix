@@ -44,6 +44,7 @@ function computeConfigFingerprint(
     initTimeoutMs: agent.initTimeoutMs,
     promptTimeoutMs: agent.promptTimeoutMs,
     idleTimeoutMs: agent.idleTimeoutMs,
+    idleTimeoutAction: agent.idleTimeoutAction ?? 'abort',
     cwd: overrides.cwd ?? null,
     env: overrides.env ?? null,
     mcpServers: overrides.mcpServers ?? null,
@@ -79,6 +80,9 @@ export class AcpAgentPool {
         initTimeoutMs: agent.initTimeoutMs,
         promptTimeoutMs: agent.promptTimeoutMs,
         idleTimeoutMs: agent.idleTimeoutMs,
+        ...(agent.idleTimeoutAction !== undefined
+          ? { idleTimeoutAction: agent.idleTimeoutAction }
+          : {}),
         ...(overrides.clientInfo ? { clientInfo: overrides.clientInfo } : {}),
       },
     });

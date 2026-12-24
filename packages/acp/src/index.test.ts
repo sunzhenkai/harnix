@@ -1109,4 +1109,180 @@ rl.on('line', (line) => {
       ).alive,
     ).toBe(false);
   });
+
+  it('emits suspected_stuck without cancelling when idleTimeoutAction=warn and clears on resumed activity', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-warn-mode-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'slow-silent-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let cancelled = false;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'warn_sid_42' } });
+  } else if (msg.method === 'session/cancel') {
+    cancelled = true;
+  } else if (msg.method === 'session/prompt') {
+    process.stderr.write('waiting on remote lock\\n');
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: cancelled ? 'WAS_CANCELLED' : 'resumed cleanly' } }
+        }
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }, 450);
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: {
+        command: process.execPath,
+        args: [agentFile],
+        promptTimeoutMs: 0,
+        idleTimeoutMs: 80,
+        idleTimeoutAction: 'warn',
+      },
+    });
+    const boundSessions: string[] = [];
+    const livenessEvents: Array<Extract<HarnessEvent, { type: 'agent.liveness' }>['liveness']> = [];
+    try {
+      const res = await harness.run(
+        { sessionId: 'local_warn_1', input: 'take your time' },
+        {
+          onEvent: (ev) => {
+            if (ev.type === 'agent.session_bound') boundSessions.push(ev.remoteSessionId);
+            if (ev.type === 'agent.liveness') livenessEvents.push(ev.liveness);
+          },
+        },
+      );
+      expect(res.text).toBe('resumed cleanly');
+      expect(boundSessions).toEqual(['warn_sid_42']);
+      const stuckEv = livenessEvents.find((l) => l.status === 'suspected_stuck');
+      expect(stuckEv).toBeDefined();
+      expect(stuckEv?.processAlive).toBe(true);
+      expect(stuckEv?.stderrTail).toContain('waiting on remote lock');
+      const activeEv = livenessEvents.find((l) => l.status === 'active');
+      expect(activeEv).toBeDefined();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('emits agent.session_bound and attaches acpSessionId + timeoutKind in error details on hard timeout', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-early-session-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'early-bound-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'remote_before_timeout' } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc_1', name: 'run_command', status: 'in_progress' }
+      }
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 60, promptTimeoutMs: 160 },
+    });
+    const bound: string[] = [];
+    try {
+      await harness.run(
+        { sessionId: 'local_early_1', input: 'slow run' },
+        {
+          onEvent: (ev) => {
+            if (ev.type === 'agent.session_bound') bound.push(ev.remoteSessionId);
+          },
+        },
+      );
+      expect.unreachable('should have thrown TIMEOUT');
+    } catch (error) {
+      expect(isHarnixError(error, 'TIMEOUT')).toBe(true);
+      expect(bound).toEqual(['remote_before_timeout']);
+      const details = (error as { details?: Record<string, unknown> }).details;
+      expect(details?.['acpSessionId']).toBe('remote_before_timeout');
+      expect(details?.['timeoutKind']).toBe('prompt_total');
+      expect(details?.['toolCalls']).toBe(1);
+      expect((error as Error).message).toContain('total timeout of 160ms');
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('still fails immediately with ACP_PROCESS_ERROR when process crashes in idleTimeoutAction=warn mode', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-warn-crash-'));
+    tempDirs.push(dir);
+    const agentFile = path.join(dir, 'crash-agent.mjs');
+    await fs.writeFile(
+      agentFile,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'crash_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    setTimeout(() => process.exit(1), 60);
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: {
+        command: process.execPath,
+        args: [agentFile],
+        promptTimeoutMs: 0,
+        idleTimeoutMs: 5_000,
+        idleTimeoutAction: 'warn',
+      },
+    });
+    try {
+      await harness.run({ input: 'crash me' });
+      expect.unreachable('should have thrown ACP_PROCESS_ERROR');
+    } catch (error) {
+      expect(isHarnixError(error, 'ACP_PROCESS_ERROR')).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  });
 });

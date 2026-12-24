@@ -196,8 +196,12 @@ export class AcpHarness implements Harness {
 
     const runId = request.runId ?? createRunId('acp');
     const emitter = new HarnessEventEmitter(runId, request.sessionId, runOptions.onEvent);
-    const effectiveTimeoutMs = request.limits?.timeoutMs ?? this.options.agent.promptTimeoutMs;
+    const rawTimeoutMs = request.limits?.timeoutMs ?? this.options.agent.promptTimeoutMs;
+    const effectiveTimeoutMs =
+      rawTimeoutMs !== undefined && rawTimeoutMs > 0 ? rawTimeoutMs : undefined;
     const { signal, cleanup } = combineSignals(runOptions.signal, effectiveTimeoutMs);
+    const runStartedAt = Date.now();
+    let totalToolCalls = 0;
 
     const ephemeral = request.sessionId === undefined;
     let conn: AcpConnectionState | undefined;
@@ -226,6 +230,11 @@ export class AcpHarness implements Harness {
         conn = request.sessionId
           ? await this.getOrCreateConnection(request.sessionId, targetCwd, signal, requestedAcpSessionId)
           : await this.openConnection(targetCwd, signal, requestedAcpSessionId);
+
+        await emitter.emit({
+          type: 'agent.session_bound',
+          remoteSessionId: conn.remoteSessionId,
+        });
 
         if (requestedModel && requestedModel !== conn.models.currentModelId) {
           await this.applyModelToConnection(conn, requestedModel, signal);
@@ -257,6 +266,7 @@ export class AcpHarness implements Harness {
             thinking += event.text;
             enqueueEmit(emitter.emit({ type: 'thought.delta', text: event.text }));
           } else if (event.kind === 'tool_call') {
+            totalToolCalls += 1;
             usage = { ...usage, toolCalls: (usage.toolCalls ?? 0) + 1 };
             const args =
               event.toolRawInput && typeof event.toolRawInput === 'object' && !Array.isArray(event.toolRawInput)
@@ -435,7 +445,29 @@ export class AcpHarness implements Harness {
       await emitter.emit({ type: 'run.completed', result });
       return result;
     } catch (error) {
-      const harnixError = toHarnixError(error, 'ACP_PROCESS_ERROR');
+      const baseError = toHarnixError(error, 'ACP_PROCESS_ERROR');
+      const isTotalTimeout =
+        baseError.code === 'TIMEOUT' &&
+        effectiveTimeoutMs !== undefined &&
+        baseError.message.includes(`exceeded timeout of ${effectiveTimeoutMs}ms`);
+      const enrichedDetails: Record<string, unknown> = {
+        ...(baseError.details ?? {}),
+        elapsedMs: Math.max(0, Date.now() - runStartedAt),
+        toolCalls: totalToolCalls,
+        ...(conn?.remoteSessionId ? { acpSessionId: conn.remoteSessionId } : {}),
+        ...(isTotalTimeout ? { timeoutKind: 'prompt_total', timeoutMs: effectiveTimeoutMs } : {}),
+      };
+      const harnixError = new HarnixError(
+        baseError.code,
+        isTotalTimeout
+          ? `ACP prompt exceeded total timeout of ${effectiveTimeoutMs}ms`
+          : baseError.message,
+        {
+          retryable: baseError.retryable,
+          details: enrichedDetails,
+          cause: baseError.cause ?? error,
+        },
+      );
       await emitter.emit({ type: 'run.failed', error: harnixError });
       if (request.sessionId) {
         await this.closeSession(request.sessionId).catch(() => {});
@@ -563,6 +595,9 @@ export class AcpHarness implements Harness {
     const endpoint = this.endpointFactory(spawnCfg);
     const client = new AcpClient(endpoint, {
       idleTimeoutMs: this.options.agent.idleTimeoutMs,
+      ...(this.options.agent.idleTimeoutAction !== undefined
+        ? { idleTimeoutAction: this.options.agent.idleTimeoutAction }
+        : {}),
       clientInfo: this.options.agent.clientInfo,
       maxLineBytes: this.options.agent.maxLineBytes,
     });

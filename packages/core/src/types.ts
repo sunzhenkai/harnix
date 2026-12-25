@@ -132,6 +132,16 @@ export interface HarnessUsage {
 
 export type HarnessLivenessStatus = 'active' | 'waiting_tool' | 'process_active' | 'suspected_stuck';
 
+export interface HarnessProcessNodeSummary {
+  readonly pid: number;
+  readonly ppid?: number;
+  readonly command: string;
+  readonly state?: string;
+  readonly wchan?: string;
+  readonly stdinTty?: string;
+  readonly waitingForInput?: boolean;
+}
+
 export interface HarnessLivenessInfo {
   readonly status: HarnessLivenessStatus;
   readonly silentMs: number;
@@ -140,8 +150,11 @@ export interface HarnessLivenessInfo {
   readonly activeTools?: readonly string[];
   readonly childProcessCount?: number;
   readonly cpuActive?: boolean;
+  readonly childCpuActive?: boolean;
   readonly stderrActive?: boolean;
   readonly stderrTail?: string;
+  readonly waitingForInput?: boolean;
+  readonly blockedChildren?: readonly HarnessProcessNodeSummary[];
   readonly message?: string;
 }
 

@@ -16,9 +16,13 @@ import {
 import { decodePermissionRequest, decodeSessionUpdate, type AcpDecodedEvent } from './events.js';
 import { JsonRpcConn, type JsonRpcStreamEndpoint } from './jsonrpc.js';
 import {
+  collectDescendantProcessTargets,
   createProcessLivenessProbe,
   evaluateProcessActivity,
+  isProcessTargetAlive,
+  terminateProcessTree,
   type AcpProcessSample,
+  type DescendantProcessTarget,
 } from './liveness.js';
 
 export interface AcpAgentSpawnConfig {
@@ -265,20 +269,42 @@ function buildSpawnEnv(config: AcpAgentSpawnConfig): NodeJS.ProcessEnv {
   return { ...base, ...config.envOverrides, ...config.env };
 }
 
-function terminateChildProcess(child: ChildProcess, signalName: NodeJS.Signals): void {
-  if (process.platform !== 'win32' && child.pid) {
-    try {
-      process.kill(-child.pid, signalName);
-      return;
-    } catch {
-      // Fall back to direct child kill if process group already exited
+function mergeDescendantTargets(
+  first: readonly DescendantProcessTarget[],
+  second: readonly DescendantProcessTarget[],
+): DescendantProcessTarget[] {
+  const byPid = new Map<number, DescendantProcessTarget>();
+  for (const item of [...first, ...second]) {
+    byPid.set(item.pid, item);
+  }
+  return [...byPid.values()];
+}
+
+async function filterAliveTargets(
+  targets: readonly DescendantProcessTarget[],
+): Promise<DescendantProcessTarget[]> {
+  if (targets.length === 0) return [];
+  const checks = await Promise.all(
+    targets.map(async (target) => ((await isProcessTargetAlive(target)) ? target : null)),
+  );
+  return checks.filter((t): t is DescendantProcessTarget => t !== null);
+}
+
+async function waitForProcessTreeExit(
+  isRootExited: () => boolean,
+  targets: readonly DescendantProcessTarget[],
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const aliveTargets = await filterAliveTargets(targets);
+    if (isRootExited() && aliveTargets.length === 0) {
+      return true;
     }
+    await new Promise((r) => setTimeout(r, 40));
   }
-  try {
-    child.kill(signalName);
-  } catch {
-    // ignore
-  }
+  const finalAlive = await filterAliveTargets(targets);
+  return isRootExited() && finalAlive.length === 0;
 }
 
 export function spawnAcpProcess(config: AcpAgentSpawnConfig): AcpEndpoint {
@@ -317,6 +343,7 @@ export function spawnAcpProcess(config: AcpAgentSpawnConfig): AcpEndpoint {
   });
 
   const isAlive = () => !exited && child.exitCode === null && !child.killed;
+  const isRootExited = () => exited || child.exitCode !== null;
 
   return {
     stdin: child.stdin,
@@ -328,22 +355,42 @@ export function spawnAcpProcess(config: AcpAgentSpawnConfig): AcpEndpoint {
       getStderrBytes: () => stderrBytes,
     }),
     close: async () => {
+      // Snapshot descendant tree BEFORE ending stdin so setsid()/PTY children that get
+      // reparented to PID 1 when the ACP parent exits can still be located and cleaned up.
+      const beforeTargets = child.pid
+        ? await collectDescendantProcessTargets(child.pid).catch(() => [] as const)
+        : ([] as const);
+
       try {
         child.stdin?.end();
       } catch {
         // ignore
       }
       const grace = waitWithCancel(1500);
-      const res = await Promise.race([waitDone.then(() => 'done' as const), grace.promise]);
+      await Promise.race([waitDone.then(() => 'done' as const), grace.promise]);
       grace.cancel();
 
-      if (res === 'timeout' && !exited && child.exitCode === null) {
-        terminateChildProcess(child, 'SIGTERM');
-        const killWait = waitWithCancel(1000);
-        const res2 = await Promise.race([waitDone.then(() => 'done' as const), killWait.promise]);
-        killWait.cancel();
-        if (res2 === 'timeout' && !exited && child.exitCode === null) {
-          terminateChildProcess(child, 'SIGKILL');
+      const afterTargets =
+        !isRootExited() && child.pid
+          ? await collectDescendantProcessTargets(child.pid).catch(() => [] as const)
+          : ([] as const);
+      const mergedTargets = mergeDescendantTargets(beforeTargets, afterTargets);
+      const survivingTargets = await filterAliveTargets(mergedTargets);
+
+      if (!isRootExited() || survivingTargets.length > 0) {
+        await terminateProcessTree(
+          !isRootExited() ? child.pid : undefined,
+          survivingTargets,
+          'SIGTERM',
+        );
+        const exitedCleanly = await waitForProcessTreeExit(isRootExited, survivingTargets, 1000);
+        if (!exitedCleanly) {
+          const stillAlive = await filterAliveTargets(survivingTargets);
+          await terminateProcessTree(
+            !isRootExited() ? child.pid : undefined,
+            stillAlive,
+            'SIGKILL',
+          );
         }
       }
     },
@@ -608,6 +655,14 @@ function formatLivenessMessage(info: Omit<HarnessLivenessInfo, 'message'>): stri
   if (info.status === 'active') {
     return 'ACP agent resumed activity';
   }
+  const waitingChild = info.blockedChildren?.find((c) => c.waitingForInput) ?? info.blockedChildren?.[0];
+  if (info.waitingForInput && waitingChild) {
+    const cmdClip =
+      waitingChild.command.length > 64
+        ? `${waitingChild.command.slice(0, 63)}…`
+        : waitingChild.command;
+    return `Waiting for interactive input: ${cmdClip} (PID ${waitingChild.pid} · ${details.join(' · ')})`;
+  }
   if (info.status === 'suspected_stuck') {
     return `ACP agent suspected stuck (${details.join(' · ')})`;
   }
@@ -626,6 +681,7 @@ export class AcpClient {
   private readonly active = new Map<string, ActivePrompt>();
   private readonly idleTimeoutMs: number;
   private readonly idleTimeoutAction: AcpIdleTimeoutAction;
+  private readonly livenessRecheckCapMs: number;
   private readonly clientInfo: { name: string; title: string; version: string };
 
   constructor(
@@ -633,10 +689,14 @@ export class AcpClient {
     options: Pick<
       AcpAgentSpawnConfig,
       'idleTimeoutMs' | 'idleTimeoutAction' | 'clientInfo' | 'maxLineBytes'
-    > = {},
+    > & { readonly livenessRecheckCapMs?: number } = {},
   ) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.idleTimeoutAction = options.idleTimeoutAction ?? 'abort';
+    this.livenessRecheckCapMs =
+      options.livenessRecheckCapMs && options.livenessRecheckCapMs > 0
+        ? options.livenessRecheckCapMs
+        : LIVENESS_RECHECK_CAP_MS;
     this.clientInfo = {
       name: options.clientInfo?.name ?? 'harnix',
       title: options.clientInfo?.title ?? 'Harnix ACP Client',
@@ -846,12 +906,19 @@ export class AcpClient {
 
       let prevSample = await this.endpoint.probeLiveness?.({ baseline: true }).catch(() => undefined);
       let lastSampleAt = Date.now();
+      let consecutiveWaitingInputProbes = 0;
       const sampleRefreshIntervalMs = Math.min(Math.max(Math.floor(this.idleTimeoutMs / 2), 1_000), 10_000);
 
       while (true) {
+        const earlyToolProbeEligible =
+          !active.emittedWaiting &&
+          active.activeTools.size > 0 &&
+          this.idleTimeoutMs > this.livenessRecheckCapMs;
         const waitMs = active.emittedWaiting
-          ? Math.min(this.idleTimeoutMs, LIVENESS_RECHECK_CAP_MS)
-          : this.idleTimeoutMs;
+          ? Math.min(this.idleTimeoutMs, this.livenessRecheckCapMs)
+          : earlyToolProbeEligible
+            ? this.livenessRecheckCapMs
+            : this.idleTimeoutMs;
         const idle = active.pendingPermissions === 0 ? waitWithCancel(waitMs) : undefined;
         const racers: Array<
           Promise<
@@ -875,6 +942,7 @@ export class AcpClient {
         }
 
         if (race.kind === 'activity') {
+          consecutiveWaitingInputProbes = 0;
           if (active.emittedWaiting || active.emittedSuspectedStuck) {
             active.emittedWaiting = false;
             active.emittedSuspectedStuck = false;
@@ -944,12 +1012,38 @@ export class AcpClient {
           );
         }
 
+        consecutiveWaitingInputProbes = evalResult.waitingForInput
+          ? consecutiveWaitingInputProbes + 1
+          : 0;
+
         const activeTools = [...active.activeTools.values()];
         const now = Date.now();
         const silentMs = Math.max(0, now - active.lastActivityAt);
         const elapsedMs = Math.max(0, now - promptStartedAt);
         const rawStderr = this.endpoint.stderrTail().trim();
         const stderrTail = rawStderr ? rawStderr.slice(-400) : undefined;
+
+        // During early silent probes (before full idleTimeoutMs), stay quiet unless OS probe
+        // confirmed an interactive TTY read block across two consecutive silent intervals.
+        if (earlyToolProbeEligible && silentMs < this.idleTimeoutMs && consecutiveWaitingInputProbes < 2) {
+          continue;
+        }
+
+        const extraTelemetry: Partial<Omit<HarnessLivenessInfo, 'message'>> = {
+          ...(evalResult.childProcessCount !== undefined
+            ? { childProcessCount: evalResult.childProcessCount }
+            : {}),
+          cpuActive: evalResult.cpuActive,
+          ...(evalResult.childCpuActive !== undefined
+            ? { childCpuActive: evalResult.childCpuActive }
+            : {}),
+          stderrActive: evalResult.stderrActive,
+          ...(stderrTail ? { stderrTail } : {}),
+          ...(evalResult.waitingForInput ? { waitingForInput: true } : {}),
+          ...(evalResult.blockedChildren && evalResult.blockedChildren.length > 0
+            ? { blockedChildren: evalResult.blockedChildren }
+            : {}),
+        };
 
         if (activeTools.length > 0) {
           active.emittedWaiting = true;
@@ -959,12 +1053,7 @@ export class AcpClient {
             elapsedMs,
             processAlive: true,
             activeTools,
-            ...(evalResult.childProcessCount !== undefined
-              ? { childProcessCount: evalResult.childProcessCount }
-              : {}),
-            cpuActive: evalResult.cpuActive,
-            stderrActive: evalResult.stderrActive,
-            ...(stderrTail ? { stderrTail } : {}),
+            ...extraTelemetry,
           };
           active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;
@@ -977,12 +1066,7 @@ export class AcpClient {
             silentMs,
             elapsedMs,
             processAlive: true,
-            ...(evalResult.childProcessCount !== undefined
-              ? { childProcessCount: evalResult.childProcessCount }
-              : {}),
-            cpuActive: evalResult.cpuActive,
-            stderrActive: evalResult.stderrActive,
-            ...(stderrTail ? { stderrTail } : {}),
+            ...extraTelemetry,
           };
           active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;
@@ -990,8 +1074,9 @@ export class AcpClient {
 
         // If the peer was previously confirmed active (e.g. a child process just exited),
         // grant one full idleTimeoutMs grace window for it to process results and respond
-        // before declaring suspected stuck or idle timeout.
-        if (active.emittedWaiting && !active.emittedSuspectedStuck) {
+        // before declaring suspected stuck or idle timeout — except when OS probe explicitly
+        // confirmed a child is blocked waiting for interactive PTY input.
+        if (active.emittedWaiting && !active.emittedSuspectedStuck && !evalResult.waitingForInput) {
           active.emittedWaiting = false;
           active.lastActivityAt = Date.now();
           continue;
@@ -1006,12 +1091,7 @@ export class AcpClient {
             elapsedMs,
             processAlive: true,
             activeTools,
-            ...(evalResult.childProcessCount !== undefined
-              ? { childProcessCount: evalResult.childProcessCount }
-              : {}),
-            cpuActive: evalResult.cpuActive,
-            stderrActive: evalResult.stderrActive,
-            ...(stderrTail ? { stderrTail } : {}),
+            ...extraTelemetry,
           };
           active.handlers.onLiveness?.({ ...baseInfo, message: formatLivenessMessage(baseInfo) });
           continue;

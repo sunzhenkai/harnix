@@ -6,14 +6,20 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { isHarnixError, type HarnessDebugEvent, type HarnessEvent } from '@harnix/core';
 import {
   AcpAgentPool,
+  AcpClient,
   AcpHarness,
   JsonRpcConn,
+  collectDescendantProcessTargets,
+  createProcessLivenessProbe,
   evaluateProcessActivity,
   extractModelsFromSessionPayload,
+  isTtyReadWchan,
   listAcpAgentModels,
   parseLinuxProcStat,
+  parseLinuxProcStatDetailed,
   parsePsCpuTimeCentiseconds,
   probeAcpAgent,
+  sanitizeProcessCommand,
 } from './index.js';
 
 const MOCK_ACP_SCRIPT = `
@@ -1283,6 +1289,523 @@ rl.on('line', (line) => {
       expect(isHarnixError(error, 'ACP_PROCESS_ERROR')).toBe(true);
     } finally {
       await harness.close();
+    }
+  });
+
+  it('sanitizes process commands, recognizes TTY read wchans, parses detailed /proc stat, and distinguishes child vs parent CPU activity', () => {
+    expect(
+      sanitizeProcessCommand(
+        'cli\0publish\0--token\0secret_tok_123\0--api-key=k_999\0MY_SECRET=abc\0https://alice:pw@example.com/repo\0Authorization: Bearer jwt_xyz',
+      ),
+    ).toBe(
+      'cli publish --token [REDACTED] --api-key=[REDACTED] MY_SECRET=[REDACTED] https://alice:[REDACTED]@example.com/repo Authorization: Bearer [REDACTED]',
+    );
+
+    expect(isTtyReadWchan('wait_woken')).toBe(true);
+    expect(isTtyReadWchan('n_tty_read')).toBe(true);
+    expect(isTtyReadWchan('tty_read')).toBe(true);
+    expect(isTtyReadWchan('futex_do_wait')).toBe(false);
+    expect(isTtyReadWchan('0')).toBe(false);
+
+    const detailed = parseLinuxProcStatDetailed(
+      '9100 (my-cli) S 9000 9100 9100 34870 9100 4194304 10 0 0 0 15 7 0 0 20 0 8 0 9876543 0 0',
+    );
+    expect(detailed).toEqual({
+      pid: 9100,
+      ppid: 9000,
+      pgrp: 9100,
+      comm: 'my-cli',
+      session: 9100,
+      ttyNr: 34870,
+      tpgid: 9100,
+      state: 'S',
+      cpuTicks: 22,
+      startTime: '9876543',
+    });
+
+    // Parent ACP ticks slightly (cpuTicks 10 -> 15) while blocked child has 0 CPU ticks:
+    // childCpuActive=false, waitingForInput=true, hasActivity=false
+    const blockedChild = {
+      pid: 9100,
+      ppid: 9000,
+      command: 'my-cli pull pkg',
+      state: 'S',
+      wchan: 'wait_woken',
+      stdinTty: '/dev/pts/12',
+      waitingForInput: true,
+    };
+    const waitingEval = evaluateProcessActivity(
+      { alive: true, childProcessCount: 1, cpuTicks: 10, childCpuTicks: 5, stderrBytes: 0 },
+      {
+        alive: true,
+        childProcessCount: 1,
+        cpuTicks: 15,
+        childCpuTicks: 5,
+        stderrBytes: 0,
+        waitingForInput: true,
+        blockedChildren: [blockedChild],
+      },
+    );
+    expect(waitingEval.cpuActive).toBe(true);
+    expect(waitingEval.childCpuActive).toBe(false);
+    expect(waitingEval.waitingForInput).toBe(true);
+    expect(waitingEval.hasActivity).toBe(false);
+    expect(waitingEval.blockedChildren).toEqual([blockedChild]);
+
+    // When child itself is consuming CPU, waitingForInput clears and hasActivity=true
+    const busyChildEval = evaluateProcessActivity(
+      { alive: true, childProcessCount: 1, cpuTicks: 10, childCpuTicks: 5, stderrBytes: 0 },
+      {
+        alive: true,
+        childProcessCount: 1,
+        cpuTicks: 20,
+        childCpuTicks: 12,
+        stderrBytes: 0,
+        waitingForInput: true,
+        blockedChildren: [blockedChild],
+      },
+    );
+    expect(busyChildEval.childCpuActive).toBe(true);
+    expect(busyChildEval.waitingForInput).toBe(false);
+    expect(busyChildEval.hasActivity).toBe(true);
+  });
+
+  it('surfaces waitingForInput and blockedChildren without misclassifying blocked child as process_active', async () => {
+    const clientToServer = new PassThrough();
+    const serverToClient = new PassThrough();
+
+    let promptResolveMsgId: number | null = null;
+    let promptSessionId = '';
+    let buffer = '';
+    clientToServer.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+          if (msg.method === 'initialize') {
+            serverToClient.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })}\n`,
+            );
+          } else if (msg.method === 'session/new') {
+            serverToClient.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'pty_sid_1' } })}\n`,
+            );
+          } else if (msg.method === 'session/prompt') {
+            promptResolveMsgId = msg.id ?? null;
+            promptSessionId = String(msg.params?.['sessionId'] ?? '');
+          }
+        }
+        nl = buffer.indexOf('\n');
+      }
+    });
+
+    const blockedChild = {
+      pid: 42424,
+      ppid: 42000,
+      command: 'demo-cli sync --target foo',
+      state: 'S',
+      wchan: 'wait_woken',
+      stdinTty: '/dev/pts/9',
+      waitingForInput: true,
+    };
+
+    const harness = new AcpHarness({
+      agent: {
+        command: 'mock',
+        idleTimeoutMs: 60,
+        idleTimeoutAction: 'warn',
+        promptTimeoutMs: 0,
+      },
+      endpointFactory: () => ({
+        stdin: clientToServer,
+        stdout: serverToClient,
+        stderrTail: () => '',
+        isAlive: () => true,
+        probeLiveness: async (opts) => ({
+          alive: true,
+          childProcessCount: 1,
+          cpuTicks: opts?.baseline ? 10 : 14, // parent ticks slightly
+          childCpuTicks: 3, // child stays idle at 3
+          stderrBytes: 0,
+          ...(opts?.baseline ? {} : { waitingForInput: true, blockedChildren: [blockedChild] }),
+        }),
+        close: async () => {
+          clientToServer.end();
+          serverToClient.end();
+        },
+      }),
+    });
+
+    const livenessEvents: Array<Extract<HarnessEvent, { type: 'agent.liveness' }>['liveness']> = [];
+    try {
+      const runPromise = harness.run(
+        { input: 'sync without tool_call' },
+        {
+          onEvent: (ev) => {
+            if (ev.type === 'agent.liveness') {
+              livenessEvents.push(ev.liveness);
+              if (ev.liveness.status === 'suspected_stuck' && promptResolveMsgId !== null) {
+                const id = promptResolveMsgId;
+                promptResolveMsgId = null;
+                serverToClient.write(
+                  `${JSON.stringify({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: {
+                      sessionId: promptSessionId,
+                      update: {
+                        sessionUpdate: 'agent_message_chunk',
+                        content: { type: 'text', text: 'unblocked' },
+                      },
+                    },
+                  })}\n`,
+                );
+                serverToClient.write(
+                  `${JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })}\n`,
+                );
+              }
+            }
+          },
+        },
+      );
+
+      const res = await runPromise;
+      expect(res.text).toBe('unblocked');
+      const stuckEv = livenessEvents.find((l) => l.status === 'suspected_stuck');
+      expect(stuckEv).toBeDefined();
+      expect(stuckEv?.waitingForInput).toBe(true);
+      expect(stuckEv?.childCpuActive).toBe(false);
+      expect(stuckEv?.blockedChildren).toEqual([blockedChild]);
+      expect(stuckEv?.message).toContain('demo-cli sync --target foo');
+      expect(stuckEv?.message).toContain('PID 42424');
+      expect(livenessEvents.some((l) => l.status === 'process_active')).toBe(false);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('cleans up detached setsid() descendant processes on closeSession even if ACP parent exits cleanly', async () => {
+    if (process.platform === 'win32') return;
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'harnix-acp-setsid-clean-'));
+    tempDirs.push(dir);
+    const pidFile = path.join(dir, 'grandchild.pid');
+    const agentFile = path.join(dir, 'setsid-agent.mjs');
+
+    await fs.writeFile(
+      agentFile,
+      `
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+rl.on('close', () => {
+  // Simulate an ACP parent exiting cleanly on EOF while leaving behind a detached setsid() PTY child
+  process.exit(0);
+});
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'setsid_sid' } });
+  } else if (msg.method === 'session/prompt') {
+    // detached: true calls setsid() on POSIX -> separate session and PGID != parent PGID
+    const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid), 'utf8');
+    grand.unref();
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc_setsid', name: 'run_command', status: 'in_progress' }
+      }
+    });
+  }
+});
+`,
+      'utf8',
+    );
+
+    const harness = new AcpHarness({
+      agent: { command: process.execPath, args: [agentFile], idleTimeoutMs: 5_000, promptTimeoutMs: 0 },
+    });
+
+    const controller = new AbortController();
+    let grandchildPid = 0;
+    try {
+      const runPromise = harness.run(
+        { sessionId: 'sess_setsid_cleanup', input: 'spawn setsid child' },
+        { signal: controller.signal },
+      );
+
+      // Wait until detached grandchild pid is written and alive
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        try {
+          const raw = await fs.readFile(pidFile, 'utf8');
+          const parsed = Number.parseInt(raw.trim(), 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            grandchildPid = parsed;
+            break;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(grandchildPid).toBeGreaterThan(0);
+
+      // Verify grandchild is alive before cancel
+      let aliveBefore = false;
+      try {
+        process.kill(grandchildPid, 0);
+        aliveBefore = true;
+      } catch {
+        aliveBefore = false;
+      }
+      expect(aliveBefore).toBe(true);
+
+      // Abort the prompt -> triggers closeSession() -> must terminate the detached setsid() grandchild too
+      controller.abort();
+      await expect(runPromise).rejects.toMatchObject({ code: 'CANCELLED' });
+
+      // Wait briefly for OS reaping
+      let aliveAfter = true;
+      const deadDeadline = Date.now() + 2000;
+      while (Date.now() < deadDeadline) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          aliveAfter = false;
+          break;
+        }
+      }
+      expect(aliveAfter).toBe(false);
+    } finally {
+      if (grandchildPid > 0) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL');
+        } catch {
+          // already dead
+        }
+      }
+      await harness.close();
+    }
+  });
+
+  it('detects a real Linux PTY-blocked child process via /proc wchan and fd/0 probe', async () => {
+    if (process.platform !== 'linux') return;
+
+    const { spawn } = await import('node:child_process');
+    // Spawn a Python helper that opens a real PTY and runs `sh -c "read dummy"` as foreground PTY leader
+    const ptyParent = spawn(
+      'python3',
+      [
+        '-c',
+        [
+          'import os, pty, time, sys',
+          'pid, fd = pty.fork()',
+          'if pid == 0:',
+          '    os.execvp("sh", ["sh", "-c", "read _orc_pty_prompt_wait"])',
+          'sys.stdout.write(f"READY:{pid}\\n")',
+          'sys.stdout.flush()',
+          'time.sleep(15)',
+        ].join('\n'),
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+
+    let childReady = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('PTY child did not start')), 3000);
+        ptyParent.stdout?.on('data', (chunk: Buffer) => {
+          if (chunk.toString('utf8').includes('READY:')) {
+            childReady = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        ptyParent.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`PTY helper exited early with code ${code}`));
+        });
+      });
+
+      // Allow sh to settle into TTY read syscall
+      await new Promise((r) => setTimeout(r, 150));
+
+      const probe = createProcessLivenessProbe(ptyParent.pid, {
+        isAlive: () => ptyParent.exitCode === null && !ptyParent.killed,
+        getStderrBytes: () => 0,
+      });
+
+      const baseline = await probe({ baseline: true });
+      await new Promise((r) => setTimeout(r, 100));
+      const curr = await probe();
+      const evalRes = evaluateProcessActivity(baseline, curr);
+
+      expect(childReady).toBe(true);
+      expect(curr.alive).toBe(true);
+      expect(curr.childProcessCount).toBeGreaterThanOrEqual(1);
+      expect(curr.waitingForInput).toBe(true);
+      expect(evalRes.waitingForInput).toBe(true);
+      expect(evalRes.hasActivity).toBe(false);
+      expect(evalRes.blockedChildren?.length).toBeGreaterThanOrEqual(1);
+      const leaf = evalRes.blockedChildren![0]!;
+      expect(leaf.waitingForInput).toBe(true);
+      expect(leaf.stdinTty).toMatch(/^\/dev\/pts\/\d+$/u);
+      expect(leaf.command).toContain('_orc_pty_prompt_wait');
+
+      // Also verify collectDescendantProcessTargets finds the setsid() PTY child
+      const targets = await collectDescendantProcessTargets(ptyParent.pid);
+      expect(targets.some((t) => t.pid === leaf.pid)).toBe(true);
+    } finally {
+      try {
+        const targets = await collectDescendantProcessTargets(ptyParent.pid);
+        for (const t of targets) {
+          try {
+            process.kill(t.pid, 'SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+        ptyParent.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  it('emits early waiting_tool with waitingForInput after two consecutive silent PTY probes well before idleTimeoutMs', async () => {
+    const clientToServer = new PassThrough();
+    const serverToClient = new PassThrough();
+    let promptMsgId: number | null = null;
+    let buf = '';
+
+    clientToServer.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+          if (msg.method === 'initialize') {
+            serverToClient.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })}\n`,
+            );
+          } else if (msg.method === 'session/new') {
+            serverToClient.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'early_pty_sid' } })}\n`,
+            );
+          } else if (msg.method === 'session/prompt') {
+            promptMsgId = msg.id ?? null;
+            serverToClient.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'early_pty_sid',
+                  update: {
+                    sessionUpdate: 'tool_call',
+                    toolCallId: 'tc_early_1',
+                    name: 'run_command',
+                    status: 'in_progress',
+                    title: 'cli sync pkg',
+                  },
+                },
+              })}\n`,
+            );
+          }
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+
+    const blocked = {
+      pid: 77777,
+      ppid: 77700,
+      command: 'cli sync pkg',
+      state: 'S',
+      wchan: 'wait_woken',
+      stdinTty: '/dev/pts/3',
+      waitingForInput: true,
+    };
+    let probeCalls = 0;
+    const client = new AcpClient(
+      {
+        stdin: clientToServer,
+        stdout: serverToClient,
+        stderrTail: () => '',
+        isAlive: () => true,
+        probeLiveness: async (opts) => {
+          if (opts?.baseline) {
+            return { alive: true, childProcessCount: 1, cpuTicks: 10, childCpuTicks: 2, stderrBytes: 0 };
+          }
+          probeCalls += 1;
+          return {
+            alive: true,
+            childProcessCount: 1,
+            cpuTicks: 10,
+            childCpuTicks: 2,
+            stderrBytes: 0,
+            waitingForInput: true,
+            blockedChildren: [blocked],
+          };
+        },
+        close: async () => {
+          clientToServer.end();
+          serverToClient.end();
+        },
+      },
+      {
+        idleTimeoutMs: 5_000,
+        idleTimeoutAction: 'warn',
+        livenessRecheckCapMs: 35,
+      },
+    );
+
+    const emitted: Array<import('@harnix/core').HarnessLivenessInfo> = [];
+    const startedAt = Date.now();
+    try {
+      await client.initialize();
+      const sid = await client.newSession('/tmp');
+      const stopReason = await client.prompt(sid, 'run cli', {
+        onLiveness: (info) => {
+          emitted.push(info);
+          if (info.waitingForInput && promptMsgId !== null) {
+            const id = promptMsgId;
+            promptMsgId = null;
+            serverToClient.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })}\n`,
+            );
+          }
+        },
+      });
+      expect(stopReason).toBe('end_turn');
+      expect(Date.now() - startedAt).toBeLessThan(1500);
+      expect(probeCalls).toBeGreaterThanOrEqual(2);
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]?.status).toBe('waiting_tool');
+      expect(emitted[0]?.waitingForInput).toBe(true);
+      expect(emitted[0]?.blockedChildren).toEqual([blocked]);
+    } finally {
+      await client.close();
     }
   });
 });

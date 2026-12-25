@@ -1,5 +1,7 @@
 # harnix
 
+简体中文 | [English](./README.en.md)
+
 统一、可集成的 TypeScript / Node.js Agent Harness 框架，面向 **LLM-Wiki**、**Sage** 等宿主项目提供一致的执行、流式事件、工具循环、权限控制与会话抽象。
 
 ## 包结构
